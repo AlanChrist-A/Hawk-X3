@@ -79,12 +79,14 @@ FORWARD_KINDS = {"OUTWARD_DEBIT", "INWARD_CREDIT", "OUTWARD_REFUND"}  # Journals
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
+# The day in India, because that is where the bank is.
 def business_date(at: datetime) -> date:
     """The India calendar day of an instant: which gold row it belongs to."""
     return at.astimezone(IST).date()
 
 
 @dataclass
+# The result of one check.
 class Result:
     id: str  # P01 ... P18.
     invariant: str  # H1 ... H12, or "--" for a supporting check.
@@ -95,11 +97,13 @@ class Result:
     measured: dict = field(default_factory=dict)  # Useful numbers for the report (counts, totals).
 
 
+# No problems = PASS. At most a few examples are kept.
 def _result(cid: str, inv: str, title: str, problems: list[str], measured: dict | None = None) -> Result:
     """PASS when there are no problems, otherwise FAIL with the first few as examples."""
     return Result(cid, inv, title, "FAIL" if problems else "PASS", len(problems), problems[:EXAMPLES], measured or {})
 
 
+# SKIP = could not be checked. Never pretend that is a PASS.
 def _skip(cid: str, inv: str, title: str, why: str) -> Result:
     return Result(cid, inv, title, "SKIP", 0, [why])
 
@@ -112,6 +116,7 @@ def signed(e: Entry, normal_side: str) -> int:
     return e.amount_paise if e.side == normal_side else -e.amount_paise
 
 
+# Groups the ledger entries, for example by account.
 def entries_by(s: Snapshot, attr: str) -> dict[str, list[Entry]]:
     """Groups entries by journal_id or account_id."""
     out: dict[str, list[Entry]] = defaultdict(list)
@@ -120,12 +125,14 @@ def entries_by(s: Snapshot, attr: str) -> dict[str, list[Entry]]:
     return out
 
 
+# Adds up a balance from its entries. The stored balance is not trusted.
 def account_balance(s: Snapshot, account_id: str) -> int:
     """An account's balance computed from its entries alone, signed by its normal side."""
     normal = s.accounts[account_id].normal_side
     return sum(signed(e, normal) for e in s.entries if e.account_id == account_id)
 
 
+# Did money really leave or arrive with this payment?
 def money_moved(p: Payment) -> bool:
     """True when the network really moved this payment's money (and the ledger agrees it did)."""
     if p.type == "OUTWARD":
@@ -133,6 +140,7 @@ def money_moved(p: Payment) -> bool:
     return p.type == "INWARD" and p.state == "POSTED"
 
 
+# Decides BY ITSELF which file lines match. It does not trust the reconciliation program.
 def clean_matched(s: Snapshot) -> set[str]:
     """
     RRNs whose settlement line is "cleanly matched", worked out from scratch (not with recon's code):
@@ -142,6 +150,7 @@ def clean_matched(s: Snapshot) -> set[str]:
     """
     if s.switch is None:
         return set()
+    # Lines per RRN, payments per RRN, network rows per RRN.
     line_count = Counter(ln.rrn for ln in s.lines)
     pays: dict[str, list[Payment]] = defaultdict(list)
     for p in s.payments.values():
@@ -149,6 +158,7 @@ def clean_matched(s: Snapshot) -> set[str]:
             pays[p.rrn].append(p)
     net = {t.rrn: t for t in s.switch}
     out = set()
+    # A line is clean only when there is exactly one of each and all agree.
     for ln in s.lines:
         if line_count[ln.rrn] != 1 or len(pays.get(ln.rrn, [])) != 1:
             continue  # Repeated somewhere, or Hawk has no (or two) payments: not clean.
@@ -163,6 +173,7 @@ def clean_matched(s: Snapshot) -> set[str]:
     return out
 
 
+# Payments whose settlement is finished.
 def cleared_rrns(s: Snapshot) -> set[str]:
     """Clean RRNs whose file has been settled (posted): their money has left 2200 / 1200."""
     posted = {p.cycle for p in s.postings}
@@ -170,6 +181,7 @@ def cleared_rrns(s: Snapshot) -> set[str]:
     return {ln.rrn for ln in s.lines if ln.cycle in posted and ln.rrn in clean}
 
 
+# Is there a break that explains this difference?
 def explained(s: Snapshot, rrn: str) -> bool:
     """A difference is explained when a break records it and is not AUTO_CLEARED (OPEN, ADJUSTED, WRITTEN_OFF)."""
     b = s.breaks.get(rrn)
@@ -182,6 +194,7 @@ def explained(s: Snapshot, rrn: str) -> bool:
 def p01_journals_balanced(s: Snapshot) -> Result:
     problems = []
     by_journal = entries_by(s, "journal_id")
+    # For each journal: add up both sides.
     for jid in s.journals:
         lines = by_journal.get(jid, [])
         debits = sum(e.amount_paise for e in lines if e.side == "D")
@@ -190,6 +203,7 @@ def p01_journals_balanced(s: Snapshot) -> Result:
             problems.append(f"journal {jid} has no entries")
         elif debits != credits:  # CAREFUL: the core double-entry rule.
             problems.append(f"journal {jid}: debits {debits} paise, credits {credits} paise")
+    # And no entry may point at a journal that does not exist.
     for jid in by_journal:
         if jid not in s.journals:
             problems.append(f"entries point at journal {jid}, which does not exist")
@@ -198,6 +212,7 @@ def p01_journals_balanced(s: Snapshot) -> Result:
 
 
 def p02_positive_amounts(s: Snapshot) -> Result:
+    # Every amount must be above zero, everywhere.
     problems = [f"entry {e.id}: {e.amount_paise} paise" for e in s.entries if e.amount_paise <= 0]
     problems += [f"payment {p.id}: {p.amount_paise} paise" for p in s.payments.values() if p.amount_paise <= 0]
     problems += [f"file line {ln.rrn}: {ln.amount_paise} paise" for ln in s.lines if ln.amount_paise <= 0]
@@ -205,6 +220,7 @@ def p02_positive_amounts(s: Snapshot) -> Result:
     return _result("P02", "H3", "Every amount is whole paise above zero", problems)
 
 
+# Goes through each customer's account, oldest entry first, and adds up again.
 def _walk_accounts(s: Snapshot):
     """Yields (account, its entries in sequence order, running balances) for customer/merchant accounts."""
     by_account = entries_by(s, "account_id")
@@ -219,6 +235,7 @@ def _walk_accounts(s: Snapshot):
         yield a, rows, sums
 
 
+# Does every stored balance equal the sum of its entries?
 def p03_balances_match_entries(s: Snapshot) -> Result:
     problems = []
     for a, rows, sums in _walk_accounts(s):
@@ -226,6 +243,7 @@ def p03_balances_match_entries(s: Snapshot) -> Result:
             if e.balance_after != want:  # The history itself was changed (or written wrongly).
                 problems.append(f"account {a.id} seq {e.account_seq}: balance_after {e.balance_after}, entries say {want}")
                 break  # One example per account is enough.
+        # Also the final balance.
         stored = s.balances.get(a.id)
         final = sums[-1] if sums else 0
         if stored is None:
@@ -239,6 +257,7 @@ def p03_balances_match_entries(s: Snapshot) -> Result:
                    {"accounts_checked": sum(1 for a in s.accounts.values() if a.kind != "SYSTEM")})
 
 
+# No customer may ever have been below zero, not even for a moment.
 def p04_never_negative(s: Snapshot) -> Result:
     problems = []
     for a, rows, sums in _walk_accounts(s):
@@ -249,6 +268,7 @@ def p04_never_negative(s: Snapshot) -> Result:
     return _result("P04", "H6", "No customer or merchant balance ever went below zero", problems)
 
 
+# Assets on one side, debts on the other: both must be equal.
 def p05_books_balance(s: Snapshot) -> Result:
     """Assets + expenses (debit-side accounts) must equal liabilities + income (credit-side accounts)."""
     debit_side = credit_side = 0
@@ -264,6 +284,7 @@ def p05_books_balance(s: Snapshot) -> Result:
                    {"debit_side_paise": debit_side, "credit_side_paise": credit_side})
 
 
+# One key, one payment.
 def p06_one_payment_per_key(s: Snapshot) -> Result:
     problems = []
     uses = Counter(pid for _, pid in s.idempotency if pid is not None)
@@ -274,6 +295,7 @@ def p06_one_payment_per_key(s: Snapshot) -> Result:
                    {"keys": len(s.idempotency), "keys_still_running": sum(1 for _, p in s.idempotency if p is None)})
 
 
+# One RRN, one payment, booked once.
 def p07_rrn_once(s: Snapshot) -> Result:
     problems = []
     rrn_payments = Counter(p.rrn for p in s.payments.values() if p.rrn)
@@ -288,6 +310,7 @@ def p07_rrn_once(s: Snapshot) -> Result:
                    {"network_payments": len(rrn_payments)})
 
 
+# The history of each payment must be a path the state machine allows.
 def p08_legal_history(s: Snapshot) -> Result:
     problems = []
     by_payment = defaultdict(list)
@@ -301,6 +324,7 @@ def p08_legal_history(s: Snapshot) -> Result:
         if not todo:
             problems.append(f"payment {p.id} ({p.state}) has no history at all")
             continue
+        # Follow the path step by step from the beginning.
         state, path = None, []
         while todo:  # Follow the chain: each move must start where the last one ended.
             nxt = [t for t in todo if t.from_state == state]
@@ -315,12 +339,14 @@ def p08_legal_history(s: Snapshot) -> Result:
             path.append(state)
             todo.remove(t)
         else:
+            # The path must end in the state that the payment has now.
             if state != p.state:
                 problems.append(f"payment {p.id}: history ends in {state}, but the payment says {p.state}")
     return _result("P08", "H8", "Every payment's history is a legal path to its current state", problems,
                    {"payments": len(s.payments), "history_rows": len(s.transitions)})
 
 
+# Each payment has exactly the journals that belong to its state, between the right accounts.
 def p09_journals_match_payments(s: Snapshot) -> Result:
     problems = []
     by_journal = entries_by(s, "journal_id")
@@ -333,17 +359,20 @@ def p09_journals_match_payments(s: Snapshot) -> Result:
             problems.append(f"journal {j.id} ({j.kind}) belongs to payment {j.payment_id}, which does not exist")
             continue
         kinds[p.id].add(j.kind)
+        # The recipe for this kind of journal.
         rule = JOURNAL_SIDES.get(j.kind)
         if rule is None:
             problems.append(f"journal {j.id}: unknown payment journal kind {j.kind}")
             continue
         want_debit, want_credit = rule(p)
         lines = by_journal.get(j.id, [])
+        # What is booked, and what should be.
         got = sorted((e.side, e.account_id, e.amount_paise) for e in lines)
         want = sorted([("D", want_debit, p.amount_paise), ("C", want_credit, p.amount_paise)])
         if got != want:  # Wrong account, wrong amount, or extra lines: money went somewhere it should not.
             problems.append(f"journal {j.id} ({j.kind}) for payment {p.id}: lines {got}, expected {want}")
     for p in s.payments.values():
+        # Which journals should this payment have?
         want = EXPECTED_JOURNALS.get((p.type, p.state))
         if want is None:
             problems.append(f"payment {p.id}: {p.type} cannot be in state {p.state}")
@@ -355,6 +384,7 @@ def p09_journals_match_payments(s: Snapshot) -> Result:
     return _result("P09", "H8", "Every payment has exactly the journals its state needs", problems)
 
 
+# Journals without a payment: deposits, settlements, corrections.
 def p10_other_journals(s: Snapshot) -> Result:
     problems = []
     by_journal = entries_by(s, "journal_id")
@@ -365,14 +395,17 @@ def p10_other_journals(s: Snapshot) -> Result:
         if j.payment_id is not None:
             continue
         lines = sorted((e.side, e.account_id, e.amount_paise) for e in by_journal.get(j.id, []))
+        # A deposit: money from the central bank account to one customer.
         if j.kind == "OPENING_DEPOSIT":
             ok = (len(lines) == 2 and lines[0][0] == "C" and lines[1][0] == "D" and lines[1][1] == RBI and lines[0][2] == lines[1][2]
                   and s.accounts.get(lines[0][1]) is not None and s.accounts[lines[0][1]].kind != "SYSTEM")
             if not ok:
                 problems.append(f"deposit journal {j.id} is not DR 1000 / CR one customer account: {lines}")
+        # A settlement belongs to exactly one settlement posting.
         elif j.kind == "SETTLEMENT":
             if posting_of[j.id] != 1:
                 problems.append(f"settlement journal {j.id} is recorded by {posting_of[j.id]} settlement postings")
+        # A correction belongs to exactly one adjustment record.
         elif j.kind == "ADJUSTMENT":
             a = adjustment_of.get(j.id)
             if a is None or adjust_count[j.id] != 1:
@@ -383,6 +416,7 @@ def p10_other_journals(s: Snapshot) -> Result:
                 problems.append(f"adjustment {a.reference}: journal lines {lines}, record says {want}")
         else:
             problems.append(f"journal {j.id} has no payment and an unknown kind {j.kind}")
+    # And the other way round: every record has its journal.
     for p in s.postings:
         if s.journals.get(p.journal_id) is None or s.journals[p.journal_id].kind != "SETTLEMENT":
             problems.append(f"cycle {p.cycle}'s posting points at {p.journal_id}, which is not a SETTLEMENT journal")
@@ -392,6 +426,7 @@ def p10_other_journals(s: Snapshot) -> Result:
     return _result("P10", "--", "Every journal without a payment is a valid deposit, settlement or adjustment", problems)
 
 
+# The entries of each account are numbered 1, 2, 3... without a hole.
 def p11_sequences(s: Snapshot) -> Result:
     problems = []
     for a, rows, _ in _walk_accounts(s):
@@ -402,6 +437,7 @@ def p11_sequences(s: Snapshot) -> Result:
         stored = s.balances.get(a.id)
         if stored is not None and stored[1] != len(rows):
             problems.append(f"account {a.id}: last_seq {stored[1]}, but it has {len(rows)} entries")
+    # The bank's own accounts have no numbers, on purpose (see Decision 0005).
     for e in s.entries:
         a = s.accounts.get(e.account_id)
         if a is not None and a.kind == "SYSTEM" and e.account_seq is not None:
@@ -409,6 +445,7 @@ def p11_sequences(s: Snapshot) -> Result:
     return _result("P11", "H10", "Every account's entry sequence is 1, 2, 3 ... with no gap", problems)
 
 
+# Every entry has one event in the outbox.
 def p12_outbox_complete(s: Snapshot) -> Result:
     title = "Every ledger change has its outbox event, and every event its change"
     if s.outbox_since is None:
@@ -419,6 +456,7 @@ def p12_outbox_complete(s: Snapshot) -> Result:
     for e in s.entries:
         if e.posted_at >= s.outbox_since and entry_events[e.id] != 1:
             problems.append(f"entry {e.id} has {entry_events[e.id]} outbox events (must be 1)")
+    # And every event belongs to a real entry.
     for o in s.outbox:
         if o.topic == "entries":
             e = entries.get(o.entry_id)
@@ -426,6 +464,7 @@ def p12_outbox_complete(s: Snapshot) -> Result:
                 problems.append(f"event {o.id} describes entry {o.entry_id}, which does not exist")
             elif (o.account_id, o.account_seq) != (e.account_id, e.account_seq):
                 problems.append(f"event {o.id} says account {o.account_id} seq {o.account_seq}, entry says {e.account_id} seq {e.account_seq}")
+    # The same for payments: as many events as state changes.
     pay_events = Counter(o.payment_id for o in s.outbox if o.topic == "payments")
     moves = Counter(t.payment_id for t in s.transitions if t.at >= s.outbox_since)
     for pid in set(pay_events) | set(moves):
@@ -436,6 +475,7 @@ def p12_outbox_complete(s: Snapshot) -> Result:
     return _result("P12", "H9", title, problems, {"outbox_events": len(s.outbox)})
 
 
+# The outbox against Kafka: nothing lost, nothing invented. Duplicates are allowed.
 def p13_kafka_complete(s: Snapshot) -> Result:
     title = "Every outbox event reached Kafka, and Kafka holds no invented event"
     if s.kafka is None:
@@ -453,6 +493,7 @@ def p13_kafka_complete(s: Snapshot) -> Result:
         "known_forged_test_events": len(s.kafka) - len(real)})
 
 
+# Is the bank quiet? Otherwise the other checks could complain about things that are just on their way.
 def p14_quiet(s: Snapshot) -> Result:
     problems = [f"payment {p.id} ({p.type}) is still PENDING" for p in s.payments.values() if p.state == "PENDING"]
     if s.switch is not None:
@@ -460,6 +501,7 @@ def p14_quiet(s: Snapshot) -> Result:
     return _result("P14", "--", "Nothing is in flight, so the picture is final", problems)
 
 
+# Our books against the network, for every RRN.
 def p15_network_agrees(s: Snapshot) -> Result:
     title = "Ledger and network agree on every RRN, or a break explains why not"
     if s.switch is None:
@@ -471,15 +513,18 @@ def p15_network_agrees(s: Snapshot) -> Result:
         p, t = pays.get(rrn), net.get(rrn)
         if (p is not None and p.state == "PENDING") or (t is not None and t.status == "DELIVERING"):
             continue  # Still in flight: P14 reports it.
+        # Did the money move for us? Did it move for them?
         hawk_moved = p is not None and money_moved(p)
         net_moved = t is not None and t.status == "SUCCESS"
         same = hawk_moved == net_moved and (not hawk_moved or (t.amount_paise == p.amount_paise and t.direction == p.type))
+        # They differ, and no break explains it: that is a real problem.
         if not same and not explained(s, rrn):
             problems.append(f"RRN {rrn}: Hawk {p.state if p else 'absent'} {p.amount_paise if p else ''}, "
                             f"network {t.status if t else 'absent'} {t.amount_paise if t else ''}, and no break")
     return _result("P15", "--", title, problems, {"rrns_compared": len(set(net) | set(pays))})
 
 
+# Work out each settlement again from its file.
 def p16_settlement_matches_files(s: Snapshot) -> Result:
     title = "Every settlement journal matches its file and the money prove matched"
     if s.switch is None:
@@ -493,6 +538,7 @@ def p16_settlement_matches_files(s: Snapshot) -> Result:
         if f is None or f.cycle != p.cycle:
             problems.append(f"cycle {p.cycle} was settled from file {p.file_sha256[:12]}, which was never imported for it")
             continue
+        # Add up the file: everything, and the part that matches.
         lines = [ln for ln in s.lines if ln.sha256 == f.sha256]
         tot = Counter()
         for ln in lines:
@@ -508,6 +554,7 @@ def p16_settlement_matches_files(s: Snapshot) -> Result:
         effect = Counter()
         for e in by_journal.get(p.journal_id, []):
             effect[e.account_id] += e.amount_paise if e.side == "D" else -e.amount_paise  # + = debit.
+        # What the journal must have moved on each of the bank's own accounts.
         net = p.file_outward - p.file_inward
         want_effect = {CLEARING: p.matched_outward, RECEIVABLE: -p.matched_inward, RBI: -net,
                        SUSPENSE: net - (p.matched_outward - p.matched_inward)}
@@ -518,6 +565,7 @@ def p16_settlement_matches_files(s: Snapshot) -> Result:
     return _result("P16", "--", title, problems, {"cycles_settled": len(s.postings)})
 
 
+# What people have corrected on this account.
 def _adjusted(s: Snapshot, code: str, normal: str) -> int:
     """How much adjustments moved one system account, signed by its normal side."""
     total = 0
@@ -529,6 +577,7 @@ def _adjusted(s: Snapshot, code: str, normal: str) -> int:
     return total
 
 
+# The strongest check: every paisa on the bank's own accounts must have a reason.
 def p17_system_accounts_explained(s: Snapshot) -> Result:
     """
     H11, widened to every system account. Each balance must equal a list of real, named items:
@@ -552,6 +601,7 @@ def p17_system_accounts_explained(s: Snapshot) -> Result:
     deposits = sum(e.amount_paise for e in s.entries
                    if e.account_id == RBI and e.side == "D"
                    and getattr(s.journals.get(e.journal_id), "kind", None) == "OPENING_DEPOSIT")
+    # The reason for each account, worked out from single payments and lines.
     want = {
         CLEARING: sum(p.amount_paise for p in pays
                       if p.type == "OUTWARD" and p.state in MONEY_MOVED_OUT and p.rrn not in cleared),
@@ -564,6 +614,7 @@ def p17_system_accounts_explained(s: Snapshot) -> Result:
         if a.kind != "SYSTEM":
             continue
         expected = want.get(a.id, 0) + _adjusted(s, a.code, a.normal_side)  # 4100, 5100: adjustments only.
+        # The balance against the reason.
         actual = account_balance(s, a.id)
         measured[a.code] = {"balance": actual, "explained": expected, "difference": actual - expected}
         if actual != expected:
@@ -571,6 +622,7 @@ def p17_system_accounts_explained(s: Snapshot) -> Result:
     return _result("P17", "H11", title, problems, measured)
 
 
+# Nothing strange may remain without a break.
 def p18_breaks_cover_unexplained(s: Snapshot) -> Result:
     title = "Every unexplained settlement line or overdue payment has a break"
     if s.switch is None:
@@ -583,6 +635,7 @@ def p18_breaks_cover_unexplained(s: Snapshot) -> Result:
             problems.append(f"cycle {ln.cycle} line {ln.rrn} ({ln.direction} {ln.amount_paise}) is unmatched and has no break")
     latest_cutoff = max((f.cutoff for f in s.files), default=None)
     net = {t.rrn: t for t in s.switch}
+    # Payments that should have been in a file by now.
     for p in s.payments.values():
         t = net.get(p.rrn) if p.rrn else None
         due = t is not None and latest_cutoff is not None and t.created_at <= latest_cutoff  # A file should have had it.
@@ -600,6 +653,7 @@ def _where(k: tuple) -> str:
     return f"{k[0]} partition {k[1]} offset {k[2]}"
 
 
+# Why the lake checks cannot run, or None.
 def _lake_skip(s: Snapshot) -> str | None:
     """Why the bronze checks cannot run, or None if they can."""
     if s.messages is None:
@@ -609,6 +663,7 @@ def _lake_skip(s: Snapshot) -> str | None:
     return None
 
 
+# Is this message older than what Kafka still keeps, or newer than our picture?
 def _in_kafka_range(s: Snapshot, k: tuple) -> str:
     """'kept' if Kafka still has this offset, 'newer' if it arrived after the Kafka read, 'older' if Kafka
     has already deleted it (retention). Only 'kept' offsets can be judged."""
@@ -616,6 +671,7 @@ def _in_kafka_range(s: Snapshot, k: tuple) -> str:
     return "older" if k[2] < low else ("newer" if k[2] >= end else "kept")
 
 
+# Kafka against bronze, message by message.
 def p19_bronze_complete(s: Snapshot) -> Result:
     title = "Every Kafka message is in bronze exactly once, byte for byte"
     why = _lake_skip(s)
@@ -626,6 +682,7 @@ def p19_bronze_complete(s: Snapshot) -> Result:
     problems += [f"{_where(k)} is in bronze {n} times" for k, n in sorted(copies.items()) if n > 1]
     bronze = {(b.topic, b.partition, b.offset): b for b in s.bronze}
     kafka = {(m.topic, m.partition, m.offset): m for m in s.messages}
+    # The fingerprints (hashes) show if a single byte differs.
     for k, m in sorted(kafka.items()):
         b = bronze.get(k)
         if b is None:
@@ -633,6 +690,7 @@ def p19_bronze_complete(s: Snapshot) -> Result:
         elif (b.key_fp, b.value_fp) != (m.key_fp, m.value_fp):
             problems.append(f"{_where(k)} differs between Kafka and bronze (bronze must hold it unchanged)")
     newer = older = 0
+    # Rows in bronze that are not in our picture of Kafka.
     for k in sorted(set(bronze) - set(kafka)):
         place = _in_kafka_range(s, k)
         if place == "newer":
@@ -646,6 +704,7 @@ def p19_bronze_complete(s: Snapshot) -> Result:
         "bronze_older_than_kafka_keeps": older})
 
 
+# Broken messages belong in quarantine, good ones do not.
 def p20_poison_quarantined(s: Snapshot) -> Result:
     title = "Every poison message is in the DLQ with its reason, and no good event is"
     why = _lake_skip(s)
@@ -657,6 +716,7 @@ def p20_poison_quarantined(s: Snapshot) -> Result:
     problems += [f"{_where(k)} is in the DLQ {n} times" for k, n in sorted(copies.items()) if n > 1]
     dlq = {(d.topic, d.partition, d.offset): d for d in s.dlq}
     reasons: Counter = Counter()
+    # The judge decides by itself if a message is broken, and compares.
     for m in s.messages:
         k = (m.topic, m.partition, m.offset)
         b, d = bronze.get(k), dlq.get(k)
@@ -690,12 +750,14 @@ def _silver_skip(s: Snapshot) -> str | None:
     return None
 
 
+# Writes down one difference.
 def _diff(problems: list[str], what: str, got, want) -> None:
     """Adds a problem when two values differ."""
     if got != want:
         problems.append(f"{what}: silver/gold has {got!r}, the ledger has {want!r}")
 
 
+# Silver against the ledger, field by field.
 def p21_silver_matches_ledger(s: Snapshot) -> Result:
     title = "Silver holds every ledger entry, payment event and payment once, field for field"
     why = _silver_skip(s)
@@ -710,6 +772,7 @@ def p21_silver_matches_ledger(s: Snapshot) -> Result:
     problems += [f"ledger entry {k} is in silver {n} times" for k, n in sorted(by_entry.items()) if n > 1]
     silver = {r.event_id: r for r in s.silver_entries}
     published = {o.id: o for o in s.outbox if o.topic == "entries"}
+    # Each published event must be there with exactly the same values.
     for eid, o in published.items():
         r, e = silver.get(eid), entries.get(o.entry_id)
         if r is None:
@@ -735,6 +798,7 @@ def p21_silver_matches_ledger(s: Snapshot) -> Result:
     # 2. Payment events: one silver row per payment event in the outbox.
     copies = Counter(r.event_id for r in s.silver_payment_events)
     problems += [f"payment event {k} is in silver {n} times" for k, n in sorted(copies.items()) if n > 1]
+    # The same for the payment events.
     pev = {r.event_id: r for r in s.silver_payment_events}
     published = {o.id: o for o in s.outbox if o.topic == "payments"}
     for eid, o in published.items():
@@ -751,6 +815,7 @@ def p21_silver_matches_ledger(s: Snapshot) -> Result:
     # 3. Payments: one silver row per payment that has events, showing its CURRENT ledger state.
     copies = Counter(r.payment_id for r in s.silver_payments)
     problems += [f"payment {k} is in silver.payments {n} times" for k, n in sorted(copies.items()) if n > 1]
+    # And for the payments.
     sp = {r.payment_id: r for r in s.silver_payments}
     with_events = {o.payment_id for o in published.values()}
     for pid in sorted(with_events):
@@ -777,6 +842,7 @@ def p21_silver_matches_ledger(s: Snapshot) -> Result:
         "entries_with_currency": sum(1 for r in s.silver_entries if r.currency is not None)})
 
 
+# The sums that a report stores.
 def gold_totals(movement, flow, payments) -> dict:
     """The few numbers that sum up gold. Saved in every prove report (P22's measured values) so that
     `hawk lake timetravel <report>` can re-read the same snapshots later and get exactly these again."""
@@ -787,6 +853,7 @@ def gold_totals(movement, flow, payments) -> dict:
             "days": len({g.business_date for g in movement} | {g.business_date for g in payments})}
 
 
+# Compares two tables of totals, key by key.
 def _compare(problems: list[str], name: str, gold: dict, ledger: dict) -> None:
     """Gold rows vs the judge's own totals, key by key: missing, extra or different."""
     for k in sorted(set(gold) | set(ledger), key=str):
@@ -799,6 +866,7 @@ def _compare(problems: list[str], name: str, gold: dict, ledger: dict) -> None:
             problems.append(f"{name} {k}: gold has {g}, the ledger has {want}")
 
 
+# Gold against the ledger. This is the end of the whole chain.
 def p22_gold_equals_ledger(s: Snapshot) -> Result:
     title = "Gold totals equal ledger totals, to the paisa"
     why = _silver_skip(s)
@@ -816,6 +884,7 @@ def p22_gold_equals_ledger(s: Snapshot) -> Result:
         problems += [f"{name} {k} appears {Counter(map(key, rows))[k]} times" for k in dup]
     # 1. Per India business day and account: debits, credits and entry count.
     want = defaultdict(lambda: [0, 0, 0])
+    # Work out every daily total again from the ledger.
     for e in covered:
         w = want[(business_date(e.posted_at), e.account_id)]
         w[0 if e.side == "D" else 1] += e.amount_paise
@@ -824,6 +893,7 @@ def p22_gold_equals_ledger(s: Snapshot) -> Result:
                                        for g in s.gold_movement}, {k: tuple(v) for k, v in want.items()})
     # 2. Per day and journal kind: journals, entries, debits, credits.
     flow = defaultdict(lambda: [set(), 0, 0, 0])
+    # The same by kind of booking.
     for e in covered:
         j = s.journals.get(e.journal_id)
         f = flow[(business_date(e.posted_at), j.kind if j else None)]
@@ -835,6 +905,7 @@ def p22_gold_equals_ledger(s: Snapshot) -> Result:
              {k: (len(v[0]), v[1], v[2], v[3]) for k, v in flow.items()})
     # 3. Per creation day, type and current state: payments and paise (payments that were published).
     with_events = {o.payment_id for o in s.outbox if o.topic == "payments"}
+    # The same for payments.
     pays = defaultdict(lambda: [0, 0])
     for p in s.payments.values():
         if p.id in with_events and p.created_at is not None:
@@ -846,6 +917,7 @@ def p22_gold_equals_ledger(s: Snapshot) -> Result:
     # 4. Every account's balance, summed from gold, equals the ledger's STORED balance (H12 in one line per
     #    account). Only for accounts whose whole history was published.
     unpublished = {e.account_id for e in s.entries if e.id not in published}
+    # All days together must give today's balance.
     net = defaultdict(int)
     for g in s.gold_movement:
         acct = s.accounts.get(g.account_id)
@@ -860,6 +932,7 @@ def p22_gold_equals_ledger(s: Snapshot) -> Result:
             problems.append(f"account {aid}: gold sums to {net.get(aid, 0)} paise, the ledger's balance is {stored}")
     # 5. The books balance in gold too: total debits = total credits.
     totals = gold_totals(s.gold_movement, s.gold_flow, s.gold_payments)
+    # And in gold, too, debits must equal credits.
     if totals["debit_paise"] != totals["credit_paise"]:
         problems.append(f"gold debits {totals['debit_paise']} != gold credits {totals['credit_paise']}")
     return _result("P22", "H12", title, problems, {**totals, "accounts_balanced": checked,
@@ -874,6 +947,7 @@ CHECKS = [p01_journals_balanced, p02_positive_amounts, p03_balances_match_entrie
 NOT_BUILT: list[tuple[str, str, str]] = []  # Every invariant H1-H12 is checked since Phase 8.
 
 
+# Runs all checks. If one crashes, it counts as failed, never as skipped.
 def run_all(s: Snapshot) -> list[Result]:
     """Every check, in order. A check that crashes counts as a FAIL (a judge must never pass by accident)."""
     out = []

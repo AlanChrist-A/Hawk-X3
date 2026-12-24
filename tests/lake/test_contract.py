@@ -19,9 +19,11 @@ import pytest
 
 from hawk.prove import contract
 
+# The list of example events, good and broken, shared with the chaos test.
 CASES = json.loads((Path(__file__).parent / "contract_cases.json").read_text(encoding="utf-8"))["cases"]
 
 
+# Turns one example from the file into the raw bytes Kafka would deliver.
 def raw(case: dict) -> bytes | None:
     """The exact Kafka bytes a case stands for."""
     if "value_b64" in case:
@@ -30,10 +32,12 @@ def raw(case: dict) -> bytes | None:
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
+# Every example must get exactly the answer written next to it.
 def test_each_case_gets_its_agreed_verdict(case):
     assert contract.reject_reason(case["topic"], raw(case)) == case["expect"]
 
 
+# Guards the list itself: each kind of mistake must appear in it at least once.
 def test_the_cases_cover_every_reason_and_both_topics():
     reasons = {(c["expect"] or "GOOD").split(":")[0] for c in CASES}
     assert reasons == {"GOOD", "NOT_JSON", "NOT_OBJECT", "WRONG_TYPE", "MISSING", "BAD"}
@@ -42,11 +46,14 @@ def test_the_cases_cover_every_reason_and_both_topics():
         assert any(c["topic"] == topic and c["expect"] for c in CASES)  # And a poisoned one.
 
 
+# If someone writes a rule our checker does not know, it must refuse loudly, not ignore the rule.
 def test_a_rule_word_it_does_not_check_is_refused(tmp_path, monkeypatch):
     bad = {"required": [], "properties": {"event_type": {"const": "x"}, "note": {"type": "string", "maxLength": 3}}}
+    # Use a small made-up schema file instead of the real one.
     (tmp_path / "s.json").write_text(json.dumps(bad))
     monkeypatch.setattr(contract, "SCHEMAS", tmp_path)
     monkeypatch.setitem(contract.TOPIC_SCHEMA, "t", "s.json")
+    # The schemas are remembered after the first read. Forget them, so the made-up one is read.
     contract.schema_for.cache_clear()
     try:
         with pytest.raises(ValueError, match="maxLength"):

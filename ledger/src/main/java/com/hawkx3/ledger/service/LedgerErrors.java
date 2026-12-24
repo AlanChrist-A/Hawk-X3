@@ -12,11 +12,13 @@ package com.hawkx3.ledger.service;
 
 import java.util.UUID;
 
+// All expected errors in one file. Each has its own type, so ApiErrorHandler can give each its own HTTP code.
 public final class LedgerErrors {
     private LedgerErrors() {} // Only a holder for the classes below.
 
     /** The account does not exist, or is a system account that customers cannot pay. */
     public static final class UnknownAccount extends RuntimeException {
+        // super(...) passes the message to Java's normal error class.
         public UnknownAccount(UUID id) { super("Unknown customer or merchant account: " + id); }
     }
 

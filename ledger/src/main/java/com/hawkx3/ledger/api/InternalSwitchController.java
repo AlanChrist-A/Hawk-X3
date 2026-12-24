@@ -20,21 +20,30 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
+// @RestController = this class answers HTTP requests; whatever a method returns is sent back as JSON.
 @RestController
+// The UPI switch calls this address when another bank sends money to one of our customers.
 public class InternalSwitchController {
 
+    // The rules for money coming in.
     private final InwardService inward;
+    // Test hook: lets a test crash us at an exact step. Off in normal use.
     private final CrashPoints crash;
 
+    // Constructor. Spring passes these helpers in at startup (dependency injection); we never create them ourselves.
     public InternalSwitchController(InwardService inward, CrashPoints crash) {
+        // Keep them in fields, so the methods below can use them.
         this.inward = inward;
         this.crash = crash;
     }
 
+    // Answers HTTP POST: the caller wants something done or created.
     @PostMapping("/internal/switch/inward")
+    // The switch repeats this call until it gets an answer, so receive() must be safe to repeat.
     public InwardResult receive(@RequestBody InwardRequest req) {
         InwardResult result = inward.receive(req); // Its own transaction, already COMMITTED when this returns.
         crash.reached(Point.INWARD_AFTER_TX); // Test hook: saved, but the switch never hears back (it will resend).
+        // ACCEPTED or REJECTED. The switch stops sending once it has this.
         return result;
     }
 }

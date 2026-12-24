@@ -11,6 +11,7 @@ package com.hawkx3.ledger.core;
 
 import java.util.UUID;
 
+// The bank's own accounts. The numbers are account codes, like in a real chart of accounts.
 public enum SystemAccount {
     RBI_SETTLEMENT(1000, Side.DEBIT), // Asset: the bank's simulated money at the central bank.
     UPI_INWARD_RECEIVABLE(1200, Side.DEBIT), // Asset: money other banks owe us for inward credits already given.
@@ -23,7 +24,9 @@ public enum SystemAccount {
     private final Side normalSide; // Which side increases it.
     private final UUID id; // Fixed database id.
 
+    // code = its number; normalSide = the side that makes it grow.
     SystemAccount(int code, Side normalSide) {
+        // Keep both values with the account.
         this.code = code;
         this.normalSide = normalSide;
         // Fixed id ending in the code: 1000 -> 00000000-0000-0000-0000-000000001000. Matches the V1 seed rows.
@@ -39,8 +42,10 @@ public enum SystemAccount {
     /** Phase 5: finds a system account by its 4-digit code, e.g. "1900". Unknown code = 400 Bad Request. */
     public static SystemAccount byCode(String code) {
         for (SystemAccount a : values()) { // Only six accounts, so a loop is fine.
+            // Compare as text, because the request sends text.
             if (String.valueOf(a.code).equals(code)) return a;
         }
+        // Better to stop than to post money to a guessed account.
         throw new IllegalArgumentException("unknown system account code: " + code);
     }
 }

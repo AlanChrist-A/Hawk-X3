@@ -28,6 +28,7 @@ from pathlib import Path
 
 from confluent_kafka import Consumer  # Kafka client.
 
+# The two topics, and the folder with the event contracts.
 TOPICS = ["hawk.ledger.entries.v1", "hawk.ledger.payments.v1"]
 BOOTSTRAP = "127.0.0.1:29092"  # CHANGE ME: Kafka's door for programs on the laptop (compose.yaml).
 BATCH = 500  # CHANGE ME: events read per round before saving and committing.
@@ -39,6 +40,7 @@ REQUIRED = {
 }
 
 
+# Compares the new number with the last one and says what it means.
 def check_seq(last: int | None, seq: int) -> str:
     """
     Decides what one account_seq means, given the last one accepted for that account.
@@ -51,13 +53,16 @@ def check_seq(last: int | None, seq: int) -> str:
     """
     if last is None:
         return "FIRST" if seq == 1 else "MIDSTREAM"
+    # Exactly the next one: good.
     if seq == last + 1:
         return "NEXT"
+    # Seen before: a duplicate.
     if seq <= last:
         return "DUP"
     return "GAP"
 
 
+# Opens the SQLite file and makes its tables.
 def open_db(path: str) -> sqlite3.Connection:
     db = sqlite3.connect(path)
     db.execute("PRAGMA journal_mode=WAL")  # kill_test.py reads while we write.
@@ -76,17 +81,21 @@ def open_db(path: str) -> sqlite3.Connection:
     return db
 
 
+# Adds 1 to a counter.
 def bump(db: sqlite3.Connection, name: str) -> None:
     db.execute("INSERT INTO counters VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET n = n + 1", (name,))
 
 
+# Handles one event.
 def handle(db: sqlite3.Connection, topic: str, part: int, offs: int, key: str | None, raw: bytes | None) -> None:
     """Saves and checks one Kafka message (inside the caller's SQLite transaction)."""
     try:
+        # Not even JSON? Write it down and go on.
         ev = json.loads(raw or b"")
     except ValueError:
         db.execute("INSERT INTO problems VALUES ('UNREADABLE', NULL, ?)", (f"{topic}/{part}/{offs}",))
         return
+    # Does it have all fields the contract asks for?
     missing = [f for f in REQUIRED.get(ev.get("event_type"), []) if f not in ev]
     if ev.get("event_type") not in REQUIRED and ev.get("event_type") != "test.forged":
         missing = ["event_type"]
@@ -94,6 +103,7 @@ def handle(db: sqlite3.Connection, topic: str, part: int, offs: int, key: str | 
         db.execute("INSERT INTO problems VALUES ('BAD_SHAPE', ?, ?)", (ev.get("event_id"), ",".join(missing)))
         return
     has_seq = topic.endswith("entries.v1") and ev.get("account_seq") is not None
+    # OR IGNORE: the event id is the primary key, so a second copy changes nothing.
     cur = db.execute("INSERT OR IGNORE INTO events VALUES (?,?,?,?,?,?,?,?,?)",
                      (ev["event_id"], topic, part, offs, key, ev["event_type"], json.dumps(ev),
                       ev.get("account_id") if has_seq else None, int(ev["account_seq"]) if has_seq else None))
@@ -101,13 +111,16 @@ def handle(db: sqlite3.Connection, topic: str, part: int, offs: int, key: str | 
         bump(db, "duplicates")
         return
 
+    # Check the numbering of this account.
     if has_seq:
         acct, seq = ev["account_id"], int(ev["account_seq"])
         row = db.execute("SELECT last_seq FROM accounts WHERE account_id = ?", (acct,)).fetchone()
         verdict = check_seq(row[0] if row else None, seq)
+        # The first event of this account.
         if verdict in ("FIRST", "MIDSTREAM"):
             db.execute("INSERT INTO accounts (account_id, last_seq, started_midstream) VALUES (?, ?, ?)",
                        (acct, seq, 1 if verdict == "MIDSTREAM" else 0))
+        # The next one. Perhaps events that waited behind a hole can follow now.
         elif verdict == "NEXT":
             # Accept it, then move over any later events we already hold (they arrived early).
             while db.execute("SELECT 1 FROM events WHERE acct = ? AND seq = ?", (acct, seq + 1)).fetchone():
@@ -117,10 +130,12 @@ def handle(db: sqlite3.Connection, topic: str, part: int, offs: int, key: str | 
             held = db.execute("SELECT 1 FROM events WHERE acct = ? AND seq > ?", (acct, seq)).fetchone()
             if not held:
                 db.execute("UPDATE accounts SET paused = 0 WHERE account_id = ?", (acct,))  # Gap healed.
+        # A new event with an old number: something is wrong.
         elif verdict == "DUP":
             bump(db, "seq_repeats")  # New event_id but an old seq: should never happen.
             db.execute("INSERT INTO problems VALUES ('SEQ_REPEAT', ?, ?)", (ev["event_id"], f"{acct} seq {seq}"))
         else:  # GAP: hold the event, pause the account, alert once per pause; last_seq stays before the hole.
+            # A hole: something is missing before this event. Pause only THIS account, all others go on.
             bump(db, "events_held_after_gap")
             paused = db.execute("SELECT paused FROM accounts WHERE account_id = ?", (acct,)).fetchone()[0]
             if not paused:
@@ -128,6 +143,7 @@ def handle(db: sqlite3.Connection, topic: str, part: int, offs: int, key: str | 
                 db.execute("UPDATE accounts SET paused = 1 WHERE account_id = ?", (acct,))
                 print(f"GAP ALERT: account {acct} expected seq {row[0] + 1}, got {seq}", flush=True)
 
+    # Payments have a version number instead. An old version after a new one is out of order.
     if topic.endswith("payments.v1"):
         pid, ver = ev["payment_id"], int(ev["version"])
         row = db.execute("SELECT last_version FROM payments WHERE payment_id = ?", (pid,)).fetchone()
@@ -138,6 +154,7 @@ def handle(db: sqlite3.Connection, topic: str, part: int, offs: int, key: str | 
                        (pid, ver, ver))
 
 
+# The main loop: read, handle, save, then tell Kafka.
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", required=True)  # SQLite results file.
@@ -153,6 +170,7 @@ def main() -> None:
     consumer.subscribe(TOPICS)
     stop = False
 
+    # Stop politely when asked to.
     def on_stop(*_):
         nonlocal stop
         stop = True
@@ -161,11 +179,13 @@ def main() -> None:
     signal.signal(signal.SIGINT, on_stop)
     print("verifier running", flush=True)
     while not stop:
+        # Read a handful of messages at a time.
         msgs = consumer.consume(num_messages=BATCH, timeout=1.0)
         good = [m for m in msgs if m.error() is None]
         if not good:
             continue
         with db:  # One SQLite transaction per batch: all saved, or none.
+            # One transaction for the whole handful.
             for m in good:
                 key = m.key().decode() if m.key() else None
                 handle(db, m.topic(), m.partition(), m.offset(), key, m.value())

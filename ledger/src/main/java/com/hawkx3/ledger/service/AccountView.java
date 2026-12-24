@@ -5,6 +5,7 @@ package com.hawkx3.ledger.service;
 
 import java.util.UUID;
 
+// What the API shows of an account.
 public record AccountView(
         UUID id, // Account ID.
         String name, // Fake display name (simulated data only).

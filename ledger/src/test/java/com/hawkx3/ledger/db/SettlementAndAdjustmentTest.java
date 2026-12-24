@@ -31,6 +31,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+// Start the whole ledger with a real Postgres in Docker (see LedgerSpringTest).
 @LedgerSpringTest
 class SettlementAndAdjustmentTest {
 
@@ -68,8 +69,11 @@ class SettlementAndAdjustmentTest {
         String body = settleBody(cycle, sha, 10_000, 7_000, 10_500, 7_000);
         // First call: a new journal.
         String first = mvc.perform(post("/internal/settlement/post").contentType(MediaType.APPLICATION_JSON).content(body))
+                // 200 = it worked.
                 .andExpect(status().isOk())
+                // Look into the JSON answer: this field must have exactly this value.
                 .andExpect(jsonPath("$.alreadyPosted").value(false))
+                // Keep the text of the answer for the next steps.
                 .andReturn().getResponse().getContentAsString();
         UUID journalId = UUID.fromString(first.replaceAll(".*\"journalId\":\"([^\"]+)\".*", "$1")); // Pull the id out of the JSON.
         // The journal's lines: 4 lines, balanced, suspense debited by 500.
@@ -90,6 +94,7 @@ class SettlementAndAdjustmentTest {
         // Same cycle, different totals: refused.
         mvc.perform(post("/internal/settlement/post").contentType(MediaType.APPLICATION_JSON)
                         .content(settleBody(cycle, sha, 10_000, 7_000, 10_600, 7_000)))
+                // 409 = this clashes with something already saved.
                 .andExpect(status().isConflict());
         // Same file, another cycle: refused.
         mvc.perform(post("/internal/settlement/post").contentType(MediaType.APPLICATION_JSON)
@@ -98,6 +103,7 @@ class SettlementAndAdjustmentTest {
         // Matched more than the file: refused as bad input.
         mvc.perform(post("/internal/settlement/post").contentType(MediaType.APPLICATION_JSON)
                         .content(settleBody(newCycle(), newSha(), 20_000, 0, 10_000, 0)))
+                // 400 = the request itself is wrong.
                 .andExpect(status().isBadRequest());
     }
 
@@ -106,16 +112,19 @@ class SettlementAndAdjustmentTest {
         String ref = "TEST-" + UUID.randomUUID();
         String body = adjustBody(ref, "5100", "1900", 500, "Network confirmed the extra line was its own error; written off.");
         mvc.perform(post("/internal/adjustments").contentType(MediaType.APPLICATION_JSON).content(body))
+                // 200 = it worked.
                 .andExpect(status().isOk()).andExpect(jsonPath("$.alreadyPosted").value(false));
         mvc.perform(post("/internal/adjustments").contentType(MediaType.APPLICATION_JSON).content(body))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.alreadyPosted").value(true)); // Safe repeat.
         // Same reference, different amount: refused.
         mvc.perform(post("/internal/adjustments").contentType(MediaType.APPLICATION_JSON)
                         .content(adjustBody(ref, "5100", "1900", 600, "Network confirmed the extra line was its own error.")))
+                // 409 = this clashes with something already saved.
                 .andExpect(status().isConflict());
         // No suspense side: refused.
         mvc.perform(post("/internal/adjustments").contentType(MediaType.APPLICATION_JSON)
                         .content(adjustBody("TEST-" + UUID.randomUUID(), "5100", "1000", 500, "Trying to move RBI money directly.")))
+                // 400 = the request itself is wrong.
                 .andExpect(status().isBadRequest());
         // Lazy reason: refused.
         mvc.perform(post("/internal/adjustments").contentType(MediaType.APPLICATION_JSON)
@@ -132,11 +141,14 @@ class SettlementAndAdjustmentTest {
         int cycle = newCycle();
         String ref = "TEST-" + UUID.randomUUID();
         mvc.perform(post("/internal/settlement/post").contentType(MediaType.APPLICATION_JSON)
+                // 200 = it worked.
                 .content(settleBody(cycle, newSha(), 100, 0, 100, 0))).andExpect(status().isOk());
         mvc.perform(post("/internal/adjustments").contentType(MediaType.APPLICATION_JSON)
                 .content(adjustBody(ref, "5100", "1900", 100, "Row created only to prove it cannot be deleted."))).andExpect(status().isOk());
         var sql = owner.sql();
+        // This must fail. If it works, the protection is broken.
         assertThatThrownBy(() -> sql.sql("UPDATE settlement_postings SET file_outward = 0 WHERE cycle = ?").param(cycle).update())
+                // And it must fail for the right reason.
                 .hasMessageContaining("append-only");
         assertThatThrownBy(() -> sql.sql("DELETE FROM adjustments WHERE reference = ?").param(ref).update())
                 .hasMessageContaining("append-only");
@@ -147,6 +159,7 @@ class SettlementAndAdjustmentTest {
         var sql = owner.sql();
         // Read access to what it must check.
         for (String t : new String[]{"payments", "journals", "ledger_entries", "settlement_postings", "adjustments"}) {
+            // Ask Postgres itself if this login has this right.
             assertThat(sql.sql("SELECT has_table_privilege('hawk_recon', ?, 'SELECT')").param(t).query(Boolean.class).single()).as(t).isTrue();
         }
         // CAREFUL: not one write right on the ledger (rule 9.2.1).

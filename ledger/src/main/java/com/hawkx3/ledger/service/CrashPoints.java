@@ -19,6 +19,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.concurrent.atomic.AtomicReference; // A thread-safe box holding one value.
 
+// @Component = Spring makes one object of this class at startup and gives it to whoever needs it.
 @Component
 public class CrashPoints {
 
@@ -36,24 +37,30 @@ public class CrashPoints {
 
     /** The exception that stands in for "the process died here". */
     public static final class SimulatedCrash extends RuntimeException {
+        // The message names the step, so a test can check that it crashed at the right place.
         public SimulatedCrash(Point p) { super("Simulated crash at " + p); }
     }
 
     private final boolean enabled; // false in the real app.
     private final AtomicReference<Point> armed = new AtomicReference<>(); // The one armed point, or null.
 
+    // Off unless the settings switch it on. Only the tests do that.
     public CrashPoints(@Value("${hawk.crash-points.enabled:false}") boolean enabled) {
+        // Remember whether crashing is allowed at all.
         this.enabled = enabled;
     }
 
     /** Arms one point. The next reached(point) throws, once. */
     public void arm(Point p) {
+        // CAREFUL: in normal use nobody can make the bank crash through this class.
         if (!enabled) throw new IllegalStateException("crash points are disabled (hawk.crash-points.enabled=false)");
+        // From now on, the next time this step is reached, it crashes.
         armed.set(p);
     }
 
     /** Disarms everything (tests call this in cleanup). */
     public void disarm() {
+        // Forget the planned crash.
         armed.set(null);
     }
 

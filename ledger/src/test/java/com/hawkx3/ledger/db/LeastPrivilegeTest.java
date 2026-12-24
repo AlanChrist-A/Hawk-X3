@@ -16,6 +16,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// Start the whole ledger with a real Postgres in Docker (see LedgerSpringTest).
 @LedgerSpringTest
 class LeastPrivilegeTest {
 
@@ -29,6 +30,7 @@ class LeastPrivilegeTest {
 
     @Test
     void appCannotEditDeleteOrEmptyHistory() {
+        // This login must not be allowed to do this.
         refused("UPDATE ledger_entries SET amount_paise = 1");
         refused("DELETE FROM ledger_entries");
         refused("TRUNCATE ledger_entries");
@@ -57,6 +59,7 @@ class LeastPrivilegeTest {
      * "must be owner of ..." for table changes only the owner may make.
      */
     private void refused(String statement) {
+        // This must fail. If it works, the protection is broken.
         assertThatThrownBy(() -> app.sql(statement).update())
                 .as(statement)
                 .satisfies(e -> {

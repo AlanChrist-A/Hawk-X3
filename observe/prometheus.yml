@@ -1,6 +1,8 @@
 # prometheus.yml - asks the Control API for its numbers every 5 seconds (Phase 12, profile "observe").
 global:
+  # Ask for new numbers every 5 seconds.
   scrape_interval: 5s
+# Whom to ask.
 scrape_configs:
   - job_name: hawk
     static_configs:

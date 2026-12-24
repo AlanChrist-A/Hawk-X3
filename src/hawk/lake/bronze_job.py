@@ -71,6 +71,7 @@ INTEGRAL = "('TINYINT', 'SMALLINT', 'INT', 'BIGINT')"  # VARIANT type names of a
 stats = {"batches": 0, "messages": 0, "poison": 0, "replayed_batches_skipped": 0, "dlq_replays_skipped": 0}
 
 
+# Starts Spark with Iceberg and a small amount of memory.
 def spark_session() -> SparkSession:
     """Spark with the Iceberg catalog "hawk" (JDBC catalog in Postgres, files in /warehouse), as in Phase 0."""
     s = (
@@ -106,44 +107,54 @@ def field(name: str) -> str:
     return f"variant_get(v, '$.{name}', 'variant')"
 
 
+# Turns one rule of the contract into an SQL condition.
 def follows_sql(x: str, rule: dict) -> str:
     """SQL that is TRUE when a present value x follows its schema rule (type, const, enum, minimum)."""
     t = f"schema_of_variant({x})"  # e.g. 'STRING', 'BIGINT', 'DECIMAL(2,1)', 'OBJECT<...>', 'VOID' for null.
     whole = f"{t} IN {INTEGRAL}"
     conds = []
+    # Which type? A field may allow several.
     if "type" in rule:
         words = rule["type"] if isinstance(rule["type"], list) else [rule["type"]]
         sql = {"string": f"{t} = 'STRING'", "integer": whole, "null": f"is_variant_null({x})"}
         conds.append("(" + " OR ".join(sql[w] for w in words) + ")")
+    # Exactly this value.
     if "const" in rule:
         c = rule["const"]
         if isinstance(c, str):
             conds.append(f"({t} = 'STRING' AND try_variant_get({x}, '$', 'string') = '{c}')")
         else:  # The only whole-number const is schema_version 1.
             conds.append(f"({whole} AND try_variant_get({x}, '$', 'bigint') = {int(c)})")
+    # One value from a list.
     if "enum" in rule:
         allowed = ", ".join(f"'{e}'" for e in rule["enum"])
         conds.append(f"({t} = 'STRING' AND try_variant_get({x}, '$', 'string') IN ({allowed}))")
+    # Not smaller than this.
     if "minimum" in rule:
         conds.append(f"({whole} AND try_variant_get({x}, '$', 'bigint') >= {int(rule['minimum'])})")
+    # A rule we do not understand must stop the job. Silently ignoring it would be dangerous.
     unknown = set(rule) - {"type", "const", "enum", "minimum", "description"}
     if unknown:  # CAREFUL: never pretend to enforce a rule we do not check.
         raise ValueError(f"bronze_job.py does not check the schema words {sorted(unknown)}")
     return " AND ".join(conds) or "TRUE"
 
 
+# One big CASE: the first thing that is wrong becomes the reason.
 def topic_reason_sql(schema: dict) -> str:
     """CASE ... END giving this topic's first problem, in the same order as the judge's validator."""
     props = schema["properties"]
     whens = [f"WHEN NOT coalesce({follows_sql(field('event_type'), props['event_type'])}, false) THEN 'WRONG_TYPE'"]
+    # Required fields that are missing.
     for name in schema["required"]:
         whens.append(f"WHEN {field(name)} IS NULL OR is_variant_null({field(name)}) THEN 'MISSING:{name}'")
+    # Fields with a wrong type.
     for name, rule in props.items():
         whens.append(f"WHEN {field(name)} IS NOT NULL AND NOT coalesce({follows_sql(field(name), rule)}, false) "
                      f"THEN 'BAD:{name}'")
     return "CASE " + " ".join(whens) + " ELSE NULL END"
 
 
+# The complete rule for both topics.
 def reason_sql() -> str:
     """The whole reject_reason expression. NULL = a good event."""
     by_topic = " ".join(
@@ -157,6 +168,7 @@ def reason_sql() -> str:
             f"{by_topic} ELSE 'WRONG_TYPE' END")
 
 
+# Adds the columns "valid" and "reject_reason".
 def classify(df: DataFrame) -> DataFrame:
     """Adds v (the parsed JSON), reject_reason, event_id and event_type to rows that have topic and value."""
     return (df.withColumn("v", F.expr("try_parse_json(CAST(value AS STRING))"))  # NULL when not strict JSON.
@@ -172,6 +184,7 @@ def classify(df: DataFrame) -> DataFrame:
 def create_tables(spark: SparkSession) -> None:
     """Creates the bronze namespace and both tables once. Format v2, partitioned by topic."""
     spark.sql("CREATE NAMESPACE IF NOT EXISTS hawk.bronze")
+    # Bronze: every message exactly as it came, good or bad.
     spark.sql(f"""CREATE TABLE IF NOT EXISTS {BRONZE} (
         topic STRING, `partition` INT, `offset` BIGINT,        -- Where the message sits in Kafka: its identity.
         kafka_timestamp TIMESTAMP,                              -- When Kafka stored it.
@@ -181,12 +194,14 @@ def create_tables(spark: SparkSession) -> None:
         valid BOOLEAN, reject_reason STRING,                    -- The contract verdict (NULL reason = good).
         ingest_batch STRING, ingested_at TIMESTAMP              -- Which micro-batch wrote it, and when.
     ) USING iceberg PARTITIONED BY (topic) TBLPROPERTIES ('format-version' = '2')""")
+    # DLQ = dead letter queue: the quarantine for broken messages.
     spark.sql(f"""CREATE TABLE IF NOT EXISTS {DLQ} (
         topic STRING, `partition` INT, `offset` BIGINT, key BINARY, value BINARY,
         reject_reason STRING, ingest_batch STRING, quarantined_at TIMESTAMP
     ) USING iceberg TBLPROPERTIES ('format-version' = '2')""")
 
 
+# Is this batch in the table already? Its tag is stored in the table's own history.
 def already_landed(spark: SparkSession, table: str, tag: str) -> bool:
     """True if a commit tagged with this batch is in the table's CURRENT history (a rollback removes it)."""
     return spark.sql(f"""
@@ -194,6 +209,7 @@ def already_landed(spark: SparkSession, table: str, tag: str) -> bool:
         WHERE h.is_current_ancestor AND s.summary['{TAG}'] = '{tag}'""").first()[0] > 0
 
 
+# Only for tests: stop here and wait to be killed.
 def maybe_pause(point: str, batch_id: int, n_rows: int, nth: int | None = None, checkpoint: str = CHECKPOINT) -> None:
     """Test-only crash point: stop here so a test can kill the container at exactly this moment.
     nth = which non-empty batch of ITS layer this is (bronze counts its own; silver passes its count)."""
@@ -204,6 +220,7 @@ def maybe_pause(point: str, batch_id: int, n_rows: int, nth: int | None = None, 
         time.sleep(3600)  # CAREFUL: test hook only. Nothing sets HAWK_BRONZE_PAUSE in normal runs.
 
 
+# Handles one batch. CAREFUL: it may run twice after a crash, so each step first asks "did I do this already?".
 def write_batch(df: DataFrame, batch_id: int) -> None:
     """One micro-batch: everything to bronze, poison also to the DLQ. Safe to run twice for one batch."""
     spark = df.sparkSession
@@ -211,14 +228,17 @@ def write_batch(df: DataFrame, batch_id: int) -> None:
     rows = classify(df.withColumnRenamed("timestamp", "kafka_timestamp")).persist()  # Used for both tables.
     # One pass over the batch gives both numbers (each count() would read Kafka and classify again).
     counted = rows.agg(F.count("*").alias("n"), F.count("reject_reason").alias("bad")).first()
+    # How many messages, and how many of them broken.
     n, n_bad = counted["n"], counted["bad"]
     if n == 0:
         rows.unpersist()
         return  # Nothing new. No empty commits.
     stats["batches"] += 1
+    # The name of this batch, the same after a restart.
     tag = f"{silver_gold.query_id(CHECKPOINT)}:{batch_id}"
     maybe_pause("before_bronze", batch_id, n)
     t1 = time.time()
+    # Step 1: write bronze, unless that is done.
     if already_landed(spark, BRONZE, tag):
         stats["replayed_batches_skipped"] += 1  # The crash came after this commit: do not write it twice.
     else:
@@ -228,6 +248,7 @@ def write_batch(df: DataFrame, batch_id: int) -> None:
              .writeTo(BRONZE).option(f"snapshot-property.{TAG}", tag).append())  # ONE atomic commit.
     maybe_pause("after_bronze", batch_id, n)
     t2 = time.time()
+    # Step 2: the broken ones also go into quarantine.
     bad = rows.where("reject_reason IS NOT NULL")
     if n_bad and already_landed(spark, DLQ, tag):
         stats["dlq_replays_skipped"] += 1
@@ -236,6 +257,7 @@ def write_batch(df: DataFrame, batch_id: int) -> None:
                     F.lit(tag).alias("ingest_batch"), F.current_timestamp().alias("quarantined_at"))
             .writeTo(DLQ).option(f"snapshot-property.{TAG}", tag).append())
     maybe_pause("after_dlq", batch_id, n)
+    # Count for the summary.
     stats["messages"] += n
     stats["poison"] += n_bad
     rows.unpersist()
@@ -243,11 +265,13 @@ def write_batch(df: DataFrame, batch_id: int) -> None:
           f"dlq {time.time() - t2:.1f} s)", flush=True)
 
 
+# One complete run: bronze first, then silver and gold.
 def catch_up(spark: SparkSession) -> int:
     """Reads every new Kafka message into bronze, then stops. Returns the exit code."""
     t0 = time.time()
     create_tables(spark)
     print(f"tables ready in {time.time() - t0:.1f} s", flush=True)
+    # Read Kafka from where the last run stopped.
     stream = (
         spark.readStream.format("kafka")
         .option("kafka.bootstrap.servers", KAFKA)
@@ -262,11 +286,13 @@ def catch_up(spark: SparkSession) -> int:
         .option("kafka.allow.auto.create.topics", "false")
         .load()
     )
+    # foreachBatch gives each batch to write_batch. The checkpoint remembers how far we are.
     query = (stream.writeStream.foreachBatch(write_batch)
              .option("checkpointLocation", CHECKPOINT)
              .trigger(availableNow=True)  # Catch up, then stop (ARCHITECTURE 11.3).
              .start())
     query.awaitTermination()
+    # Numbers for the summary.
     stats["bronze_seconds"] = round(time.time() - t0, 1)
     stats["bronze_rows"] = spark.table(BRONZE).count()
     stats["dlq_rows"] = spark.table(DLQ).count()
@@ -275,6 +301,7 @@ def catch_up(spark: SparkSession) -> int:
         run = f"{silver_gold.query_id(CHECKPOINT)}@{time.strftime('%Y%m%dT%H%M%S')}"
         stats["silver"] = silver_gold.catch_up(spark, maybe_pause, run)
         tables += silver_gold.PROD.all()
+    # The snapshot ids: with them this exact state can be read again later.
     snaps = {t: spark.sql(f"SELECT snapshot_id FROM {t}.history WHERE is_current_ancestor "
                           f"ORDER BY made_current_at DESC LIMIT 1").first() for t in tables}
     stats["snapshot_ids"] = {t: (r[0] if r else None) for t, r in snaps.items()}
@@ -282,6 +309,7 @@ def catch_up(spark: SparkSession) -> int:
     return 0
 
 
+# Checks the SQL rules against the shared list of good and broken events.
 def selftest(spark: SparkSession) -> int:
     """Runs the Spark SQL validator on every agreed case. 0 = all agree, 1 = a disagreement."""
     cases = json.loads(CASES.read_text())["cases"]
@@ -292,6 +320,7 @@ def selftest(spark: SparkSession) -> int:
         data.append((c["name"], c["topic"], bytearray(raw) if raw is not None else None, c["expect"]))
     df = spark.createDataFrame(data, "name STRING, topic STRING, value BINARY, expect STRING")
     wrong = 0
+    # Compare each answer with the expected one.
     for r in classify(df).select("name", "expect", "reject_reason").collect():
         ok = r["expect"] == r["reject_reason"]
         wrong += not ok

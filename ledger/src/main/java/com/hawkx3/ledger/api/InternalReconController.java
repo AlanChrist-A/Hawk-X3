@@ -22,23 +22,33 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
+// @RestController = this class answers HTTP requests; whatever a method returns is sent back as JSON.
 @RestController
+// "Internal" = called by our own tools (hawk recon), never by customers. CAREFUL: it has no login; only 127.0.0.1 can reach it.
 public class InternalReconController {
 
+    // The rules for settling a cycle.
     private final SettlementService settlement;
+    // The rules for corrections.
     private final AdjustmentService adjustments;
 
+    // Constructor. Spring passes these helpers in at startup (dependency injection); we never create them ourselves.
     public InternalReconController(SettlementService settlement, AdjustmentService adjustments) {
+        // Keep them in fields, so the methods below can use them.
         this.settlement = settlement;
         this.adjustments = adjustments;
     }
 
+    // Answers HTTP POST: the caller wants something done or created.
     @PostMapping("/internal/settlement/post")
+    // Settle one day's cycle with the network. All checks are in SettlementService.
     public SettlementResult post(@RequestBody SettlementRequest req) {
         return settlement.post(req); // One transaction; safe to call again with the same body.
     }
 
+    // Answers HTTP POST: the caller wants something done or created.
     @PostMapping("/internal/adjustments")
+    // Post one correction for a difference that a person investigated.
     public AdjustmentResult adjust(@RequestBody AdjustmentRequest req) {
         return adjustments.adjust(req); // One transaction; safe to call again with the same body.
     }

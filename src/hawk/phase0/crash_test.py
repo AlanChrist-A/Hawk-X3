@@ -38,6 +38,7 @@ CONNECT_URL = "http://127.0.0.1:8083/connectors/phase0-events"  # Kafka Connect 
 PG_DSN = "host=127.0.0.1 port=5442 dbname=hawk user=hawk password=hawk_local_only"
 
 
+# One HTTP call, using only the standard library.
 def http(method: str, url: str, body: dict | None = None) -> dict:
     """Send one HTTP request and return the JSON reply as a dict."""
     data = json.dumps(body).encode() if body is not None else None  # Body as JSON bytes, or nothing.
@@ -46,11 +47,13 @@ def http(method: str, url: str, body: dict | None = None) -> dict:
         return json.loads(resp.read() or b"{}")  # Parse the reply (empty reply = empty dict).
 
 
+# Gives Debezium its settings and waits until it runs.
 def register_connector(timeout_s: float = 120) -> None:
     """Create or update the Debezium connector, then wait until it and its task are RUNNING."""
     config = json.loads(CONNECTOR_FILE.read_text())  # Load connect/phase0-connector.json.
     deadline = time.monotonic() + timeout_s  # Stop trying after this moment.
     while True:  # Kafka Connect can take a while to boot, so keep retrying.
+        # Not ready yet? Try again until the time is up.
         try:
             http("PUT", f"{CONNECT_URL}/config", config)  # PUT = create it, or update it if it exists.
             status = http("GET", f"{CONNECT_URL}/status")  # Ask how it is doing.
@@ -67,6 +70,7 @@ def register_connector(timeout_s: float = 120) -> None:
         time.sleep(3)  # Wait a little, then try again.
 
 
+# Puts many rows into Postgres.
 def insert_rows(run_id: str, rows: int, seed: int) -> tuple[int, int]:
     """Insert test rows, then return (count, total paise) as Postgres sees them."""
     rng = random.Random(seed)  # Seeded random = the same amounts every time with the same seed.
@@ -79,17 +83,20 @@ def insert_rows(run_id: str, rows: int, seed: int) -> tuple[int, int]:
                     copy.write_row((run_id, amount))
         conn.commit()  # One transaction: all rows become visible together.
         with conn.cursor() as cur:  # Read back what Postgres actually stored.
+            # Count them, so we know what must arrive.
             cur.execute("SELECT count(*), coalesce(sum(amount_paise), 0) FROM phase0_events WHERE run_id = %s", (run_id,))
             count, total = cur.fetchone()  # Postgres is the source of truth for the comparison.
     return int(count), int(total)  # Plain ints for the report.
 
 
+# What has arrived so far: rows, money, and the number of runs.
 def sink_numbers(sink: Path) -> tuple[int, int, int]:
     """Return (unique rows, total paise, deliveries including duplicates) from the sink."""
     if not sink.exists():  # Consumer has not created the file yet.
         return 0, 0, 0
     for _ in range(20):  # Retry briefly: right after a kill, SQLite may be busy repairing its WAL file.
         db = sqlite3.connect(sink, timeout=5)  # Open read access; wait up to 5 s if the file is locked.
+        # The table may not exist yet.
         try:
             count, total = db.execute("SELECT count(*), coalesce(sum(amount_paise), 0) FROM received").fetchone()
             row = db.execute("SELECT v FROM stats WHERE k = 'deliveries'").fetchone()  # May be missing very early.
@@ -103,12 +110,14 @@ def sink_numbers(sink: Path) -> tuple[int, int, int]:
     raise RuntimeError(f"Could not read sink file {sink}")  # Never silently report wrong numbers.
 
 
+# The command that starts the consumer.
 def consumer_cmd(run_id: str, sink: Path, pause: float) -> list[str]:
     """Build the command that starts crash_consumer.py with the same Python we are using."""
     return [sys.executable, "-m", "hawk.phase0.crash_consumer", "--run-id", run_id, "--sink", str(sink),
             "--pause-after-batch", str(pause)]
 
 
+# The test: write rows, kill the consumer in the middle, start it again, compare.
 def main() -> int:
     parser = argparse.ArgumentParser(description="Phase 0 CDC crash test")
     parser.add_argument("--rows", type=int, default=10_000)  # CHANGE ME: rows to insert. The plan says 10,000.
@@ -122,6 +131,7 @@ def main() -> int:
     out_dir = ROOT / "data" / "phase0"  # Where results go.
     out_dir.mkdir(parents=True, exist_ok=True)  # Create the folder if needed.
     sink = out_dir / f"sink-{run_id}.sqlite"  # This run's sink file.
+    # Print what we sent.
     print(f"Run ID: {run_id}")
 
     register_connector()  # Step 1: make sure Debezium is streaming.
@@ -139,6 +149,7 @@ def main() -> int:
     first.kill()  # CAREFUL: hard kill (TerminateProcess on Windows, SIGKILL on Linux). No cleanup runs.
     first.wait()  # Wait until the operating system confirms it is gone.
     at_kill = sink_numbers(sink)  # How far it got before dying.
+    # The kill came in the middle of the work, as planned.
     print(f"Killed consumer with {at_kill[0]} of {pg_count} rows saved")
 
     # Step 4: restart at full speed. It resumes from the last offset committed to Kafka.
@@ -164,6 +175,7 @@ def main() -> int:
     }
     (out_dir / f"crash-test-{run_id}.json").write_text(json.dumps(report, indent=2))  # Save the report.
     print(json.dumps(report, indent=2))  # Show it too.
+    # The verdict: the same number of rows AND the same money on both sides.
     print("PASS: no rows lost" if passed else "FAIL: rows or money missing")
     return 0 if passed else 1  # Exit code tells scripts and CI whether it passed.
 

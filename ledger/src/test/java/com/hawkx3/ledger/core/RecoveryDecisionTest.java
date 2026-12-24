@@ -23,12 +23,14 @@ class RecoveryDecisionTest {
 
     @Test
     void successIsAlwaysPostedNeverReversed() {
+        // For this answer from the network, this is the only right decision.
         assertThat(RecoveryDecision.decide(SwitchStatus.SUCCESS, YOUNG, WINDOW)).isEqualTo(Action.POST);
         assertThat(RecoveryDecision.decide(SwitchStatus.SUCCESS, OLD, WINDOW)).isEqualTo(Action.POST);
     }
 
     @Test
     void finalNoFromTheNetworkIsReversed() {
+        // For this answer from the network, this is the only right decision.
         assertThat(RecoveryDecision.decide(SwitchStatus.FAILED, YOUNG, WINDOW)).isEqualTo(Action.REVERSE);
         assertThat(RecoveryDecision.decide(SwitchStatus.VOIDED, YOUNG, WINDOW)).isEqualTo(Action.REVERSE);
     }
@@ -44,12 +46,14 @@ class RecoveryDecisionTest {
 
     @Test
     void noAnswerMeansWaitEvenWhenOld() {
+        // For this answer from the network, this is the only right decision.
         assertThat(RecoveryDecision.decide(SwitchStatus.UNREACHABLE, YOUNG, WINDOW)).isEqualTo(Action.WAIT);
         assertThat(RecoveryDecision.decide(SwitchStatus.UNREACHABLE, Duration.ofDays(2), WINDOW)).isEqualTo(Action.WAIT);
     }
 
     @Test
     void theVoidAnswerIsFinal() {
+        // For this answer from the network, this is the only right decision.
         assertThat(RecoveryDecision.afterVoid(VoidResult.VOIDED)).isEqualTo(Action.REVERSE);
         assertThat(RecoveryDecision.afterVoid(VoidResult.ALREADY_FAILED)).isEqualTo(Action.REVERSE);
         assertThat(RecoveryDecision.afterVoid(VoidResult.ALREADY_SUCCESS)).isEqualTo(Action.POST); // It landed first.

@@ -26,6 +26,7 @@ from pyspark.sql import functions as F  # Column helpers like F.col, F.lit and F
 ROWS = 1_000  # CHANGE ME: rows to write. More rows = slower, more memory.
 TABLE = "hawk.phase0.smoke"  # catalog.namespace.table. "hawk" is the catalog name set below.
 
+# Start Spark.
 spark = (
     SparkSession.builder.appName("hawk-phase0-iceberg-smoke")  # Name shown in Spark logs.
     # Adds Iceberg's extra SQL commands (like MERGE INTO) to Spark.
@@ -55,6 +56,7 @@ df = spark.range(1, ROWS + 1).select(  # spark.range makes ids 1..ROWS without r
 )
 df.writeTo(TABLE).append()  # Append = one atomic Iceberg commit = one new snapshot.
 
+# Read the table back and add everything up.
 result = (
     spark.table(TABLE)  # Read the Iceberg table back.
     .where(F.col("run_id") == run_id)  # Only this run's rows (older runs stay in the table).
@@ -63,6 +65,7 @@ result = (
 )
 snapshots = spark.table(TABLE + ".snapshots").orderBy("committed_at").collect()  # Iceberg's version history.
 
+# Print the numbers and the verdict.
 print(f"Run ID: {run_id}")
 print(f"Rows read back: {result['n']} (expected {ROWS})")
 print(f"Total paise: {result['total']} (expected {expected_total})")

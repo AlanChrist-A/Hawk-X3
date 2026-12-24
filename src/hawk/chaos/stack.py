@@ -39,6 +39,7 @@ READY_TIMEOUT = 300  # CHANGE ME: seconds allowed for the whole stack to answer 
 OWNER_DSN = phase3.OWNER_DSN  # CAREFUL: local-only owner login, used ONLY to see whether Postgres is up.
 
 
+# Runs a command and stops with its output if it fails.
 def run(*cmd: str, cwd: Path = ROOT) -> None:
     """Runs a command and stops everything if it fails (its output is shown in the error)."""
     done = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
@@ -46,6 +47,7 @@ def run(*cmd: str, cwd: Path = ROOT) -> None:
         raise RuntimeError(f"{' '.join(cmd)} failed:\n{done.stdout[-2000:]}\n{done.stderr[-2000:]}")
 
 
+# A ledger that is already running would spoil the test.
 def ledger_already_running() -> bool:
     """True if something answers on the ledger's port. We never kill an unknown process; we stop instead."""
     try:
@@ -55,6 +57,7 @@ def ledger_already_running() -> bool:
         return False
 
 
+# Asks again and again until something is ready.
 def wait_for(name: str, ready, timeout: float = READY_TIMEOUT) -> None:
     """Polls ready() until it returns True, or gives up with a clear message."""
     deadline = time.time() + timeout
@@ -69,6 +72,7 @@ def wait_for(name: str, ready, timeout: float = READY_TIMEOUT) -> None:
     raise RuntimeError(f"{name} did not become ready in {timeout} s")
 
 
+# Is our code newer than the Docker image? Then it must be built again.
 def switch_image_stale() -> bool:
     """True when the switch image is missing or older than any file it is built from."""
     done = subprocess.run(["docker", "image", "inspect", f"{PROJECT}-switch", "--format", "{{.Created}}"],
@@ -80,6 +84,7 @@ def switch_image_stale() -> bool:
     return max(p.stat().st_mtime for p in (hawk / "__init__.py", *(hawk / "switch").glob("*.*"))) > built
 
 
+# CAREFUL: deletes Hawk's own test data. Only volumes with Hawk's label are touched.
 def reset() -> None:
     """CAREFUL: deletes the Postgres and Kafka data volumes, then brings the stack back empty."""
     print("reset: docker compose down, delete the Postgres and Kafka volumes, then up")
@@ -93,17 +98,20 @@ def reset() -> None:
         names = subprocess.run(["docker", "volume", "ls", "-q", "--filter", f"label=com.docker.compose.volume={vol}",
                                 "--filter", f"label=com.docker.compose.project={PROJECT}"],
                                capture_output=True, text=True, check=True).stdout.split()
+        # Only the volumes found above.
         for name in names:
             run("docker", "volume", "rm", name)
     # Build the switch image only when its code changed. An unneeded build waits in Docker's one shared
     # builder behind other projects' builds (met Dec 22, 2026: 10 minutes of waiting for nothing).
     run(*COMPOSE, "up", "-d", *(["--build"] if switch_image_stale() else []), *SERVICES)
+    # Wait for each service before going on.
     wait_for("postgres", lambda: psycopg.connect(OWNER_DSN, connect_timeout=2).close() is None)
     wait_for("switch", lambda: httpx.get(f"{SWITCH}/healthz", timeout=2).status_code == 200)
     wait_for("kafka connect", lambda: httpx.get("http://127.0.0.1:8083/", timeout=2).status_code == 200)
     wait_for("kafka", kafka_answers)
 
 
+# Does Kafka answer?
 def kafka_answers() -> bool:
     """True once Kafka hands out its topic list. Raises (meaning "not yet") while it is still starting.
 
@@ -116,6 +124,7 @@ def kafka_answers() -> bool:
     return True
 
 
+# Can Java really start this file? A build that was cut off leaves a broken one.
 def runnable(jar: Path) -> bool:
     """
     True when the jar is Spring Boot's runnable jar (its manifest names the launcher).
@@ -131,6 +140,7 @@ def runnable(jar: Path) -> bool:
         return False
 
 
+# Builds the ledger, but only if the source is newer than the last build.
 def build_jar() -> None:
     """Rebuilds the ledger jar when any file under ledger/src/main (or the pom) is newer than the jar."""
     sources = [p for p in (ROOT / "ledger" / "src" / "main").rglob("*") if p.is_file()] + [ROOT / "ledger" / "pom.xml"]
@@ -146,6 +156,7 @@ def build_jar() -> None:
 START_AT = "7"  # CHANGE ME: the Flyway version a fresh Break the Bank starts at. V8 arrives mid-run (add_schema_field).
 
 
+# Starts the ledger. A fresh bank begins with an older database version, so the upgrade can be tested.
 def start_ledger(out: Path, fresh: bool = True) -> phase3.Ledger:
     """Starts the real ledger, then the outbox connector. On a fresh (wiped) stack, Flyway stops at
     START_AT (V1..V7), so the schema scenario can roll V8 out mid-run. CAREFUL: with --keep-data the

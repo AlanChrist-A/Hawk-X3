@@ -33,6 +33,7 @@ from hawk.prove import checks, sources
 OUT = Path(__file__).resolve().parents[3] / "data" / "prove"  # CHANGE ME: where reports are saved.
 
 
+# Waits until no payment is on its way. A moving bank cannot be checked fairly.
 def wait_quiet(seconds: float) -> bool:
     """Waits until no payment is PENDING and the switch is delivering nothing. True = quiet."""
     deadline = time.time() + seconds
@@ -51,6 +52,7 @@ def wait_quiet(seconds: float) -> bool:
         time.sleep(1)
 
 
+# Takes the picture, runs all checks, returns (exit code, report).
 def prove(skip: set[str] = frozenset(), quiet_seconds: float = 0, label: str = "",
           before_picture: Callable[[], dict] | None = None) -> tuple[int, dict]:
     """Runs everything once. Returns (exit code, report). Used by the CLI and by the chaos runner.
@@ -60,17 +62,21 @@ def prove(skip: set[str] = frozenset(), quiet_seconds: float = 0, label: str = "
     if quiet_seconds:
         wait_quiet(quiet_seconds)  # If it never gets quiet, P14 will say so.
     before = None
+    # Something to do first, for example bringing the lake up to date.
     if before_picture is not None:
         try:
             before = before_picture()
         except Exception as ex:  # noqa: BLE001 - a failed catch-up is reported; P19 then shows what is missing.
             before = {"error": repr(ex)}
     try:
+        # The picture: all sources, read one time.
         snap = sources.take(skip)
     except sources.SourceUnavailable as ex:
         return 2, {"passed": False, "label": label, "error": str(ex)}
+    # All 22 checks look at the same picture.
     results = checks.run_all(snap)
     failed = [r for r in results if r.status == "FAIL"]
+    # The report. It also names what was NOT checked.
     report = {
         "passed": not failed,
         "label": label,
@@ -91,6 +97,7 @@ def prove(skip: set[str] = frozenset(), quiet_seconds: float = 0, label: str = "
     return (1 if failed else 0), report
 
 
+# Prints the report for people.
 def print_report(report: dict) -> None:
     """The table people read. One line per check, then the first few problems of any failure."""
     if "error" in report:
@@ -101,6 +108,7 @@ def print_report(report: dict) -> None:
           f"{c['payments']} payments, {c['entries']} entries, {c['outbox_events']} events, {c['settled_cycles']} settled cycles, "
           f"{c['bronze_rows']} bronze rows, {c['dlq_rows']} in the DLQ, {c.get('silver_entries', 0)} silver entries, "
           f"{c.get('gold_rows', 0)} gold rows")
+    # One line for each check, with examples only if something is wrong.
     for r in report["checks"]:
         print(f"  {r['status']:4}  {r['id']}  {r['invariant']:4} {r['title']:<72} {r['bad']:>5} bad")
         if r["status"] != "PASS":
@@ -111,6 +119,7 @@ def print_report(report: dict) -> None:
     print("PROVED: every check passed" if report["passed"] else "NOT PROVED: see the failures above")
 
 
+# The options of the command.
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="hawk prove", description="Hawk X3's final judge (Phases 6-8)")
     ap.add_argument("--skip", action="append", default=[], choices=["switch", "kafka", "lake", "bronze"],
@@ -125,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.catch_up:
         from hawk.lake import runner  # Only needed for this option (it starts a Spark container).
         catch_up = runner.run_lake
+    # Run, print, save.
     code, report = prove(set(args.skip), args.wait_quiet, args.label, catch_up)
     print_report(report)
     OUT.mkdir(parents=True, exist_ok=True)

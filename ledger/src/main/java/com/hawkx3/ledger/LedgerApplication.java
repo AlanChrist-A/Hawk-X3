@@ -17,6 +17,7 @@ import java.util.TimeZone; // Java's default time zone setting.
 
 @SpringBootApplication // Scan this package for components and auto-configure the database, Flyway, etc.
 @EnableScheduling // Needed for the recovery worker's timer.
+// The class Java starts. Spring scans this package, finds the marked classes below it and connects them.
 public class LedgerApplication {
 
     public static void main(String[] args) { // Java always starts a program from main().

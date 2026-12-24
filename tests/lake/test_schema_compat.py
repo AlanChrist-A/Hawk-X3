@@ -24,21 +24,25 @@ import pytest
 
 from hawk.prove import contract
 
+# baseline = the event format as it was first agreed. current = the format today.
 HERE = Path(__file__).parent
 BASELINE = HERE / "schema_baseline"
 CURRENT = contract.SCHEMAS
 NAMES = sorted(p.name for p in BASELINE.glob("*.json"))
 
 
+# Reads one schema file.
 def load(folder: Path, name: str) -> dict:
     return json.loads((folder / name).read_text(encoding="utf-8"))
 
 
+# A new contract file without a baseline would not be protected at all.
 def test_there_is_a_baseline_for_every_contract():
     assert NAMES and NAMES == sorted(p.name for p in CURRENT.glob("*.json"))
 
 
 @pytest.mark.parametrize("name", NAMES)
+# Old readers must survive: no old field may disappear or change its meaning.
 def test_old_fields_unchanged_and_nothing_removed(name):
     old, new = load(BASELINE, name)["properties"], load(CURRENT, name)["properties"]
     for field, rule in old.items():
@@ -48,11 +52,13 @@ def test_old_fields_unchanged_and_nothing_removed(name):
 
 
 @pytest.mark.parametrize("name", NAMES)
+# Making a field required (or no longer required) would also break someone.
 def test_required_list_unchanged(name):
     assert load(CURRENT, name)["required"] == load(BASELINE, name)["required"]
 
 
 @pytest.mark.parametrize("name", NAMES)
+# New fields are allowed only if they are optional.
 def test_new_fields_are_optional_and_checkable(name):
     old, new = load(BASELINE, name), load(CURRENT, name)
     added = set(new["properties"]) - set(old["properties"])
@@ -61,11 +67,13 @@ def test_new_fields_are_optional_and_checkable(name):
         assert set(new["properties"][field]) <= contract.SUPPORTED, f"{name}: {field} uses a rule nobody checks"
 
 
+# The strongest check: every event that was good before must still be good now.
 def test_every_old_good_event_is_still_good():
     cases = json.loads((HERE / "contract_cases.json").read_text(encoding="utf-8"))["cases"]
     new_fields = set()
     for name in NAMES:
         new_fields |= set(load(CURRENT, name)["properties"]) - set(load(BASELINE, name)["properties"])
+    # Leave out examples that use the new fields on purpose.
     old_good = [c for c in cases if c["expect"] is None and not any(f'"{f}"' in (c["value"] or "") for f in new_fields)]
     assert len(old_good) >= 5  # The good v1 events from Phase 7.
     for c in old_good:

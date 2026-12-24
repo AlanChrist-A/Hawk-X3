@@ -15,6 +15,7 @@ from hawk.risk import compare, dataset
 from hawk.risk.evaluate import evaluate
 
 
+# Prints one result, percentages for the patterns.
 def show(name: str, r: dict) -> None:
     print(f"\n{name}")
     for k, v in r.items():
@@ -25,21 +26,26 @@ def show(name: str, r: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Which job? argparse refuses anything else.
     ap = argparse.ArgumentParser(prog="hawk risk", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("job", choices=["lock", "rules", "compare"])
     job = ap.parse_args(argv).job
+    # Fix the data once.
     if job == "lock":
         dataset.write_lock()
         print(dataset.LOCK.read_text())
         return 0
+    # The agreed data, and the table made from it.
     world = dataset.locked_world()
     t = dataset.table(world)
+    # The big comparison.
     if job == "compare":
         report = compare.compare(world, t)
         for name, r in report["results"].items():
             show(name, r)
         print(f"\nlive model: {report['live_model']}, alarm level {report['alarm_level']}; keep the GNN: {report['keep_gnn']}")
         return 0
+    # Otherwise: only the rules.
     result = evaluate(world, t, compare.rules_score(t))
     show("rules, test days 45-59", result)
     (dataset.CACHE / "rules.json").write_text(json.dumps(result, indent=2))

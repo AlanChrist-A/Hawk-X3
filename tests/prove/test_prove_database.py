@@ -33,6 +33,7 @@ from hawk.prove import checks, sources
 from hawk.prove.snapshot import KafkaEvent, Snapshot, SwitchTxn
 from prove_bank import add_silver_gold  # Phase 8: the correct silver and gold for a snapshot.
 
+# Folders: the real migration files are used, not copies.
 ROOT = Path(__file__).resolve().parents[2]
 MIGRATIONS = ROOT / "ledger" / "src" / "main" / "resources" / "db" / "migration"
 # CAREFUL: local-only logins. The owner (a superuser) is used ONLY to build and corrupt the test databases.
@@ -43,21 +44,26 @@ PLACEHOLDERS = {"ledgerAppUser": "hawk_ledger", "ledgerAppPassword": "ledger_app
                 "cdcPassword": "cdc_local_only", "reconUser": "hawk_recon", "reconPassword": "recon_local_only",
                 "auditUser": "hawk_audit", "auditPassword": "audit_local_only",
                 "riskUser": "hawk_risk", "riskPassword": "risk_local_only"}
+# Two customers and three accounts of the bank.
 A, B = "aaaaaaaa-1111-0000-0000-00000000000a", "bbbbbbbb-1111-0000-0000-00000000000b"
 RBI, RECV, CLEAR = (f"00000000-0000-0000-0000-00000000{c}" for c in ("1000", "1200", "2200"))
 RUN = uuid.uuid4().hex[:8]  # So two test runs never share database names.
+# The name of the throw-away database. RUN makes it different each time.
 SEED = "prove_seed_" + RUN
 
 
+# A connection with all rights.
 def owner(db: str, **kw) -> psycopg.Connection:
     return psycopg.connect(dbname=db, connect_timeout=3, **OWNER, **kw)
 
 
+# The address for the login that may only read.
 def audit_dsn(db: str) -> str:
     """prove's loader takes a connection string; build it with psycopg's own helper."""
     return psycopg.conninfo.make_conninfo(dbname=db, **{k: str(v) for k, v in AUDIT.items()})
 
 
+# Builds all tables with our own SQL files, like Flyway does.
 def migrate(db: str) -> None:
     """Runs every migration in version order, one transaction each, the way Flyway does."""
     files = sorted(MIGRATIONS.glob("V*__*.sql"), key=lambda p: int(re.match(r"V(\d+)__", p.name).group(1)))
@@ -75,6 +81,7 @@ def migrate(db: str) -> None:
         conn.execute("GRANT SELECT ON flyway_schema_history TO hawk_audit")
 
 
+# Fills in a few correct payments.
 def seed(db: str) -> None:
     """A small correct bank, written with the same INSERTs the ledger app makes."""
     with owner(db) as conn:
@@ -89,6 +96,7 @@ def seed(db: str) -> None:
                 q("INSERT INTO ledger_entries (id, journal_id, account_id, side, amount_paise) VALUES "
                   "(gen_random_uuid(), %s, %s, 'D', %s), (gen_random_uuid(), %s, %s, 'C', %s)", (j, RBI, amount, j, acct, amount))
 
+        # Helper: one payment with its history and its journal.
         def pay(ptype, frm, to, amount, state, rrn, journal, debit, credit, key=None):
             with conn.transaction():  # Payment, its first history row, its journal (and key) together.
                 pid = q("""INSERT INTO payments (id, type, from_account, to_account, amount_paise, state, rrn, counterparty)
@@ -106,6 +114,7 @@ def seed(db: str) -> None:
                       (key, pid))
             return pid
 
+        # One payment inside the bank, one out, one in.
         pay("ON_US", A, B, 1_000, "POSTED", None, "ON_US", A, B, key="seed-key-1")
         out = pay("OUTWARD", A, None, 2_000, "PENDING", "RSEED1", "OUTWARD_DEBIT", A, CLEAR, key="seed-key-2")
         with conn.transaction():  # The network said SUCCESS: PENDING -> POSTED.
@@ -115,11 +124,13 @@ def seed(db: str) -> None:
         pay("INWARD", None, B, 700, "POSTED", "RSEED2", "INWARD_CREDIT", RECV, B)
 
 
+# Runs the judge on one database.
 def judge(db: str) -> dict[str, checks.Result]:
     """The real loader as hawk_audit, plus a network log and a Kafka that agree with the seed."""
     snap = Snapshot()
     sources.load_postgres(snap, audit_dsn(db))
     now = datetime.now(timezone.utc)
+    # What the network would say about these payments.
     snap.switch = [SwitchTxn("RSEED1", "OUTWARD", "SUCCESS", 2_000, now), SwitchTxn("RSEED2", "INWARD", "SUCCESS", 700, now)]
     snap.kafka = [KafkaEvent(o.id, "hawk.ledger.x.v1", "x") for o in snap.outbox]  # As if Kafka got everything.
     snap.messages, snap.kafka_marks, snap.bronze, snap.dlq = [], {}, [], []  # Phase 7: an empty lake (P19/P20 are tested in test_checks.py).
@@ -128,10 +139,12 @@ def judge(db: str) -> dict[str, checks.Result]:
 
 
 @pytest.fixture(scope="module")
+# Builds one good database. Each test then gets a fast copy of it.
 def seeded():
     try:
         conn = owner("postgres", autocommit=True)  # CREATE / DROP DATABASE need autocommit.
     except psycopg.OperationalError as ex:
+        # In the big test a missing database is a failure. On a laptop without Docker it is only skipped.
         if os.environ.get("HAWK_REQUIRE_DB"):
             pytest.fail(f"compose Postgres is required but not reachable: {ex}")
         pytest.skip(f"compose Postgres not running: {ex}")
@@ -142,6 +155,7 @@ def seeded():
             migrate(SEED)
             seed(SEED)
 
+            # TEMPLATE = Postgres copies the whole database in one step.
             def copy(name: str) -> str:
                 """A fresh copy of the seeded bank (a template copy is a fast file copy)."""
                 db = "prove_" + name + "_" + RUN
@@ -151,10 +165,12 @@ def seeded():
 
             yield copy
         finally:
+            # Tidy up: delete only the databases made here.
             for db in made:
                 conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db)))
 
 
+# The healthy database passes every check.
 def test_the_seeded_bank_passes(seeded):
     results = judge(SEED)
     assert {k: r.examples for k, r in results.items() if r.status != "PASS"} == {}
@@ -174,6 +190,7 @@ CORRUPTIONS = [
 
 
 @pytest.mark.parametrize("name, change, must_fail", CORRUPTIONS, ids=[c[0] for c in CORRUPTIONS])
+# Try to damage it. First the database itself must refuse. Then switch the guards off, damage it, and the judge must notice.
 def test_corruption_is_refused_then_caught(seeded, name, change, must_fail):
     db = seeded(name)
     params = {"A": A, "B": B, "RECV": RECV}
@@ -187,5 +204,6 @@ def test_corruption_is_refused_then_caught(seeded, name, change, must_fail):
             conn.execute("SET LOCAL session_replication_role = replica")  # Skips every trigger in this transaction.
             changed = conn.execute(change, params).rowcount
     assert changed > 0  # The corruption really happened.
+    # Now ask the judge.
     results = judge(db)
     assert results[must_fail].status == "FAIL", f"prove did not notice {name}"

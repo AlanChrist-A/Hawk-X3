@@ -31,6 +31,7 @@ import static com.hawkx3.ledger.support.TruthCheck.assertMatchesTruth;
 import static com.hawkx3.ledger.support.TruthCheck.expectedBalance;
 import static org.assertj.core.api.Assertions.assertThat;
 
+// Start the whole ledger with a real Postgres in Docker (see LedgerSpringTest).
 @LedgerSpringTest
 class OutwardPaymentTest extends NetworkTestBase {
 
@@ -38,26 +39,35 @@ class OutwardPaymentTest extends NetworkTestBase {
 
     @Test
     void successPostsOnceAndDebitsOnce() {
+        // A new customer for this test only.
         UUID a = customer(50_000);
+        // Send money to another bank.
         PaymentOutcome out = payOut(key(), a, 12_550);
         assertThat(out.httpStatus()).isEqualTo(201);
+        // Finished: the money has moved.
         assertThat(out.payment().state()).isEqualTo(PaymentState.POSTED);
         assertThat(out.payment().journals()).extracting(JournalRef::kind).containsExactly("OUTWARD_DEBIT"); // No journal at POSTED.
         assertThat(out.payment().rrn()).startsWith("HX");
+        // The balance must be exactly right.
         assertThat(balance(a)).isEqualTo(37_450L);
         assertThat(sw.truthOf(out.payment().rrn()).orElseThrow().get("status")).isEqualTo("SUCCESS");
+        // Our books and the network must tell the same story.
         assertMatchesTruth(owner.sql(), sw, List.of(out.payment().rrn()));
         assertThat(balance(a)).isEqualTo(expectedBalance(sw, a, 50_000));
     }
 
     @Test
     void declineReversesWithANewMirrorJournal() {
+        // A new customer for this test only.
         UUID a = customer(50_000);
+        // Tell the network simulator to misbehave.
         sw.faults("DECLINE", 1, 0, false);
+        // Send money to another bank.
         PaymentOutcome out = payOut(key(), a, 10_000);
         assertThat(out.httpStatus()).isEqualTo(200); // REVERSED.
         assertThat(out.payment().state()).isEqualTo(PaymentState.REVERSED);
         assertThat(out.payment().failureReason()).isEqualTo("BENEFICIARY_BANK_DECLINED");
+        // These journals were written, in this order, and no others.
         assertThat(out.payment().journals()).extracting(JournalRef::kind).containsExactly("OUTWARD_DEBIT", "OUTWARD_REVERSAL");
         assertThat(balance(a)).isEqualTo(50_000L); // Money back.
         assertMatchesTruth(owner.sql(), sw, List.of(out.payment().rrn()));
@@ -65,7 +75,9 @@ class OutwardPaymentTest extends NetworkTestBase {
 
     @Test
     void insufficientFundsFailsWithoutCallingTheSwitch() {
+        // A new customer for this test only.
         UUID a = customer(1_000);
+        // Send money to another bank.
         PaymentOutcome out = payOut(key(), a, 1_001);
         assertThat(out.payment().state()).isEqualTo(PaymentState.FAILED);
         assertThat(out.payment().failureReason()).isEqualTo("INSUFFICIENT_FUNDS");
@@ -76,6 +88,7 @@ class OutwardPaymentTest extends NetworkTestBase {
 
     @Test
     void replyLostStaysPendingThenRecoveryPosts() throws Exception {
+        // A new customer for this test only.
         UUID a = customer(50_000);
         String k = key();
         sw.faults("ACCEPT_THEN_TIMEOUT", 1, 2_000, false); // Switch moves the money, reply arrives after our 1 s timeout.
@@ -86,62 +99,80 @@ class OutwardPaymentTest extends NetworkTestBase {
 
         PaymentOutcome retry = payOut(k, a, 5_000); // The caller retries while it is still unknown.
         assertThat(retry.replayed()).isTrue();
+        // Not finished yet, and it must say so.
         assertThat(retry.payment().state()).isEqualTo(PaymentState.PENDING);
 
+        // Let the recovery run until the payment is finished.
         PaymentView done = recoverUntilFinal(out.payment().id(), RECOVERY_LIMIT);
         assertThat(done.state()).isEqualTo(PaymentState.POSTED); // Status SUCCESS -> post, never reverse.
         assertThat(payOut(k, a, 5_000).payment().state()).isEqualTo(PaymentState.POSTED); // A later retry shows the live state.
         assertThat(balance(a)).isEqualTo(45_000L);
+        // Our books and the network must tell the same story.
         assertMatchesTruth(owner.sql(), sw, List.of(done.rrn()));
+        // The balance must be exactly right.
         assertThat(balance(a)).isEqualTo(expectedBalance(sw, a, 50_000));
     }
 
     @Test
     void lostRequestIsVoidedAfterTheSafeWindowThenReversed() throws Exception {
+        // A new customer for this test only.
         UUID a = customer(50_000);
         sw.faults("DROP", 1, 2_000, false); // The request never reaches the network.
         PaymentOutcome out = payOut(key(), a, 7_000);
+        // Not finished yet, and it must say so.
         assertThat(out.payment().state()).isEqualTo(PaymentState.PENDING);
 
         recovery.runOnce(); // Inside the 2 s window: NOT_FOUND must NOT be treated as a failure.
         assertThat(payment(out.payment().id()).state()).isEqualTo(PaymentState.PENDING);
 
+        // Let the recovery run until the payment is finished.
         PaymentView done = recoverUntilFinal(out.payment().id(), RECOVERY_LIMIT);
+        // Taken back: the customer has the money again.
         assertThat(done.state()).isEqualTo(PaymentState.REVERSED);
         assertThat(done.failureReason()).isEqualTo("VOIDED");
         assertThat(sw.truthOf(done.rrn()).orElseThrow().get("status")).isEqualTo("VOIDED"); // Blocked forever.
         assertThat(balance(a)).isEqualTo(50_000L);
+        // Our books and the network must tell the same story.
         assertMatchesTruth(owner.sql(), sw, List.of(done.rrn()));
     }
 
     @Test
     void lateRequestArrivingAfterTheVoidIsRefused() throws Exception {
+        // A new customer for this test only.
         UUID a = customer(50_000);
         sw.faults("LATE", 1, 5_000, false); // Lands at the switch after 5 s, long after the 2 s window.
         PaymentOutcome out = payOut(key(), a, 3_000);
+        // Let the recovery run until the payment is finished.
         PaymentView done = recoverUntilFinal(out.payment().id(), RECOVERY_LIMIT);
         assertThat(done.state()).isEqualTo(PaymentState.REVERSED); // VOIDED at about 2 s.
         Thread.sleep(4_000); // Let the late copy arrive at the switch.
         assertThat(sw.truthOf(done.rrn()).orElseThrow().get("status")).isEqualTo("VOIDED"); // The VOID won; no money moved.
         assertThat(balance(a)).isEqualTo(50_000L);
+        // Our books and the network must tell the same story.
         assertMatchesTruth(owner.sql(), sw, List.of(done.rrn()));
+        // The balance must be exactly right.
         assertThat(balance(a)).isEqualTo(expectedBalance(sw, a, 50_000));
     }
 
     @Test
     void lateRequestArrivingInsideTheWindowIsPosted() throws Exception {
+        // A new customer for this test only.
         UUID a = customer(50_000);
         sw.faults("LATE", 1, 1_500, false); // Arrives at 1.5 s, before the 2 s window ends.
         PaymentOutcome out = payOut(key(), a, 3_000);
+        // Not finished yet, and it must say so.
         assertThat(out.payment().state()).isEqualTo(PaymentState.PENDING);
+        // Let the recovery run until the payment is finished.
         PaymentView done = recoverUntilFinal(out.payment().id(), RECOVERY_LIMIT);
         assertThat(done.state()).isEqualTo(PaymentState.POSTED); // "Not found" earlier was NOT a failure.
         assertThat(balance(a)).isEqualTo(47_000L);
+        // Our books and the network must tell the same story.
         assertMatchesTruth(owner.sql(), sw, List.of(done.rrn()));
     }
 
     @Test
     void switchThatCannotAnswerLeavesThePaymentPending() throws Exception {
+        // A new customer for this test only.
         UUID a = customer(50_000);
         sw.faults("ACCEPT_THEN_TIMEOUT", 1, 2_000, true); // Money moved, and status/VOID now answer 503.
         PaymentOutcome out = payOut(key(), a, 4_000);
@@ -158,8 +189,10 @@ class OutwardPaymentTest extends NetworkTestBase {
 
     @Test
     void manyRecoveryWorkersFinishEachPaymentExactlyOnce() throws Exception {
+        // A new customer for this test only.
         UUID a = customer(1_000_000);
         List<UUID> ids = new ArrayList<>();
+        // Several threads, so that things really happen at the same time.
         ExecutorService pool = Executors.newFixedThreadPool(10);
         try {
             sw.faults("DROP", 10, 1_500, false); // 10 lost requests -> will be VOIDED and reversed.
@@ -182,6 +215,7 @@ class OutwardPaymentTest extends NetworkTestBase {
             }
             for (Future<?> f : workers) f.get(); // Rethrows any worker error.
         } finally {
+            // Always stop the threads, also after a failure.
             pool.shutdownNow();
         }
         long posted = ids.stream().filter(id -> payment(id).state() == PaymentState.POSTED).count();
@@ -195,6 +229,7 @@ class OutwardPaymentTest extends NetworkTestBase {
         }
         assertThat(balance(a)).isEqualTo(1_000_000L - 10 * 1_000L); // Only the 10 posted payments left the account.
         assertMatchesTruth(owner.sql(), sw, ids.stream().map(id -> payment(id).rrn()).toList());
+        // The balance must be exactly right.
         assertThat(balance(a)).isEqualTo(expectedBalance(sw, a, 1_000_000));
     }
 
@@ -204,7 +239,9 @@ class OutwardPaymentTest extends NetworkTestBase {
         for (int i = 0; i < n; i++) futures.add(pool.submit(() -> payOut(key(), from, 1_000)));
         List<UUID> ids = new ArrayList<>();
         for (Future<PaymentOutcome> f : futures) {
+            // Wait for each one. An error inside a thread would show up here.
             PaymentOutcome out = f.get();
+            // Not finished yet, and it must say so.
             assertThat(out.payment().state()).isEqualTo(PaymentState.PENDING);
             ids.add(out.payment().id());
         }

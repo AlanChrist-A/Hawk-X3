@@ -6,6 +6,7 @@ package com.hawkx3.ledger.service;
 import java.time.Instant; // A moment in time (UTC).
 import java.util.UUID;
 
+// One line of an account statement.
 public record StatementLine(
         long seq, // 1, 2, 3 ... per account, with no gaps (H7/H10).
         UUID journalId, // The journal this line belongs to.

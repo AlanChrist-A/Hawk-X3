@@ -23,6 +23,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// Start the whole ledger with a real Postgres in Docker (see LedgerSpringTest).
 @LedgerSpringTest
 class NetworkGuardsTest {
 
@@ -45,6 +46,7 @@ class NetworkGuardsTest {
     @Test
     void networkPaymentsMustHaveTheirShape() {
         JdbcClient sql = owner.sql();
+        // A new customer for this test only.
         UUID a = customer();
         UUID b = customer();
         assertThatThrownBy(() -> insert(sql, "OUTWARD", a, null, "R-" + UUID.randomUUID(), null)) // No payee VPA.
@@ -60,6 +62,7 @@ class NetworkGuardsTest {
     @Test
     void anRrnCanBeUsedOnlyOnce() {
         JdbcClient sql = owner.sql();
+        // A new customer for this test only.
         UUID b = customer();
         String rrn = "R-" + UUID.randomUUID();
         insert(sql, "INWARD", null, b, rrn, "x@bank");
@@ -70,9 +73,11 @@ class NetworkGuardsTest {
     @Test
     void theOutsidePartyCanNeverChange() {
         JdbcClient sql = owner.sql();
+        // A new customer for this test only.
         UUID b = customer();
         String rrn = "R-" + UUID.randomUUID();
         insert(sql, "INWARD", null, b, rrn, "x@bank");
+        // This must fail. If it works, the protection is broken.
         assertThatThrownBy(() -> sql.sql("UPDATE payments SET counterparty = 'thief@bank' WHERE rrn = ?").param(rrn).update())
                 .hasMessageContaining("H8 violated"); // H8: facts are frozen.
     }
@@ -81,7 +86,9 @@ class NetworkGuardsTest {
     void theLedgerLoginCannotOpenTheSwitchTruth() {
         String switchUrl = pg.getJdbcUrl().replace("/" + pg.getDatabaseName(), "/switch_sim"); // Same server, switch database.
         assertThatThrownBy(() -> DriverManager.getConnection(switchUrl, appUser, appPassword).close())
+                // It must be this kind of error.
                 .isInstanceOf(SQLException.class)
+                // And it must fail for the right reason.
                 .hasMessageContaining("permission denied for database");
         assertThat(appUser).isEqualTo("hawk_ledger"); // Sanity: we really tried as the app login.
     }

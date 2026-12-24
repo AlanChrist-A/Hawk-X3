@@ -11,6 +11,7 @@ from hawk.recon import __main__ as cli
 
 
 class FakeResponse:  # Just enough of an httpx response for fetch().
+    # A fake web answer.
     def __init__(self, body):
         self.body = body
 
@@ -25,6 +26,7 @@ class FakeResponse:  # Just enough of an httpx response for fetch().
         return b"file bytes"
 
 
+# A fake switch that offers one file with the given name.
 def fake_switch(monkeypatch, tmp_path, file_name):
     """Points the folders at tmp_path and makes the switch list one file called file_name."""
     monkeypatch.setattr(cli, "INBOX", tmp_path / "inbox")
@@ -36,6 +38,7 @@ def fake_switch(monkeypatch, tmp_path, file_name):
 
 
 @pytest.mark.parametrize("bad", ["../../evil.csv", "..\\evil.csv", "C:/Windows/evil.csv", "HAWK_SETTLE_0001.csv.exe"])
+# A name like ../../x would write outside our folder (path traversal). It must be refused.
 def test_unsafe_names_are_refused_and_nothing_is_written(monkeypatch, tmp_path, bad):
     fake_switch(monkeypatch, tmp_path, bad)
     with pytest.raises(ValueError, match="unsafe settlement file name"):
@@ -43,6 +46,7 @@ def test_unsafe_names_are_refused_and_nothing_is_written(monkeypatch, tmp_path, 
     assert [p.name for p in tmp_path.rglob("*") if p.is_file()] == []  # Not one byte anywhere.
 
 
+# A normal name still works.
 def test_a_real_name_still_downloads(monkeypatch, tmp_path):
     fake_switch(monkeypatch, tmp_path, "HAWK_SETTLE_0001.csv")
     assert cli.fetch() == ["HAWK_SETTLE_0001.csv"]

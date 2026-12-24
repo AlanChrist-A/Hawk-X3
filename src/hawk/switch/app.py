@@ -76,6 +76,7 @@ class Faults:
             if self.mode == "NONE" or self.remaining == 0:  # No rule active.
                 return "NONE"
             if self.remaining > 0:  # Counted rule: one less to go.
+                # Count one use down, but never the special value -1 ("for ever").
                 self.remaining -= 1
             if self.mode == "CHAOS":  # Random pick by weight.
                 return self.rng.choices(list(CHAOS_WEIGHTS), weights=list(CHAOS_WEIGHTS.values()))[0]
@@ -93,6 +94,7 @@ class PayIn(BaseModel):
     amount_paise: int = Field(gt=0)  # H3: whole paise above zero.
 
 
+# The body of "set the fault rule". FastAPI refuses a request that does not fit.
 class FaultsIn(BaseModel):
     mode: str = "NONE"  # One of MODES.
     count: int = -1  # How many payments get it; -1 = all until changed.
@@ -101,16 +103,19 @@ class FaultsIn(BaseModel):
     seed: int = 42  # CHAOS random seed.
 
 
+# The body of "send us money from another bank".
 class InwardIn(BaseModel):
     to_account: str = Field(min_length=1, max_length=64)  # The Hawk account that receives.
     amount_paise: int = Field(gt=0)  # Whole paise above zero.
     payer_vpa: str = Field(default="someone@otherbank", min_length=1, max_length=100)  # The outside payer.
 
 
+# The body of "give this earlier payment back".
 class RefundIn(BaseModel):
     original_rrn: str = Field(min_length=1, max_length=40)  # The outward payment being returned.
 
 
+# The body of "close the settlement day", with the mistakes to plant.
 class SettlementCloseIn(BaseModel):
     """Phase 5: how many of each fault to inject into this cycle (all 0 = a clean file)."""
     drop: int = Field(default=0, ge=0, le=100)  # Lines left out -> MISSING_IN_SETTLEMENT.
@@ -124,6 +129,7 @@ class SettlementCloseIn(BaseModel):
     seed: int = 7  # Same seed = same payments picked.
 
 
+# Builds the web app. Tests pass their own settings; normally the environment decides.
 def create_app(dsn: str | None = None, ledger_url: str | None = None, deliver: bool = True) -> FastAPI:
     """
     Builds the app. A factory (instead of a global app) lets tests pass their own database
@@ -135,6 +141,7 @@ def create_app(dsn: str | None = None, ledger_url: str | None = None, deliver: b
     faults = Faults()  # Fault rule, starts as NONE.
     stop = threading.Event()  # Set on shutdown to end the delivery loop.
 
+    # A thread that brings inward payments to the ledger again and again until it answers.
     def deliver_loop() -> None:
         """
         Pushes inward payments to Hawk until Hawk gives a final answer. If Hawk is down or
@@ -144,6 +151,7 @@ def create_app(dsn: str | None = None, ledger_url: str | None = None, deliver: b
         """
         with httpx.Client(base_url=ledger_url, timeout=5.0) as client:  # CHANGE ME: 5 s per delivery attempt.
             while not stop.is_set():  # Run until the app shuts down.
+                # One broken delivery must not stop the others.
                 try:
                     for row in store.undelivered():  # Oldest first.
                         body = {  # The LEDGER's API uses camelCase names (Java style).
@@ -153,6 +161,7 @@ def create_app(dsn: str | None = None, ledger_url: str | None = None, deliver: b
                             "payerVpa": row["payer"],
                             "originalRrn": row["original_rrn"],
                         }
+                        # The ledger may be down or slow. Then we simply try again in the next round.
                         try:
                             r = client.post("/internal/switch/inward", json=body)  # Hand it to Hawk.
                         except httpx.HTTPError as e:  # Hawk down or too slow: try again next round.
@@ -163,17 +172,20 @@ def create_app(dsn: str | None = None, ledger_url: str | None = None, deliver: b
                             continue
                         answer = r.json()  # {"result": "ACCEPTED" | "REJECTED", "reason": ...}
                         status = "SUCCESS" if answer["result"] == "ACCEPTED" else "FAILED"  # Hawk's answer becomes the truth.
+                        # The ledger answered: remember how it ended.
                         store.finish_inward(row["rrn"], status, answer.get("reason"))
                 except Exception:  # Never let one bad round kill the loop (e.g. database restarting).
                     log.exception("delivery round failed")
                 stop.wait(0.3)  # CHANGE ME: pause between rounds. Smaller = faster delivery, more load.
 
     @asynccontextmanager
+    # Runs once when the app starts and once when it stops.
     async def lifespan(_: FastAPI):
         """Runs once at start-up and once at shutdown."""
         store.create_schema()  # Make sure the table exists.
         worker = threading.Thread(target=deliver_loop, name="inward-delivery", daemon=True)  # daemon = never blocks exit.
         if deliver:  # Tests of the switch alone switch this off.
+            # Start the delivery thread together with the app.
             worker.start()
         yield  # The app serves requests while we are paused here.
         stop.set()  # Shutdown: ask the loop to finish.
@@ -181,15 +193,18 @@ def create_app(dsn: str | None = None, ledger_url: str | None = None, deliver: b
     app = FastAPI(title="Hawk X3 UPI Switch Simulator", lifespan=lifespan)
 
     @app.get("/healthz")
+    # "Are you alive?" Docker asks this every few seconds.
     def healthz() -> dict:
         """Liveness check used by Docker and Testcontainers."""
         return {"ok": True}
 
     # Plain "def" endpoints run on a thread pool, so a sleeping request never blocks the others.
     @app.post("/sim/upi/pay")
+    # Hawk asks: please move this money to the other bank.
     def pay(body: PayIn) -> dict:
         """Hawk sends one payment out. Repeating the same RRN never pays twice."""
         existing = store.get(body.rrn)  # Retry of an RRN we already know?
+        # This RRN was here before: give the same answer again. The network is idempotent too.
         if existing is not None:
             return answer(existing)  # Same answer as before (or VOIDED). Nothing new happens.
         mode = faults.take()  # Which failure (if any) this payment gets.
@@ -197,19 +212,24 @@ def create_app(dsn: str | None = None, ledger_url: str | None = None, deliver: b
             time.sleep(faults.delay_ms / 1000)  # Silence until Hawk gives up waiting.
             raise HTTPException(status_code=504, detail="request lost (simulated)")
         if mode == "LATE":  # Stuck in the network, arrives after Hawk stopped waiting.
+            # Wait first, then accept. Hawk has stopped listening by then: this is how a late success is made.
             time.sleep(faults.delay_ms / 1000)
             row = store.record_outward(body.rrn, body.payer_account, body.payee_vpa, body.amount_paise, "SUCCESS", None)
             return answer(row)  # If Hawk VOIDed meanwhile, this says VOIDED and no money moved.
         if mode == "DECLINE":  # The other bank refuses.
+            # Refused by the other bank.
             row = store.record_outward(body.rrn, body.payer_account, body.payee_vpa, body.amount_paise,
                                        "FAILED", "BENEFICIARY_BANK_DECLINED")
             return answer(row)
+        # Accepted.
         row = store.record_outward(body.rrn, body.payer_account, body.payee_vpa, body.amount_paise, "SUCCESS", None)
         if mode == "ACCEPT_THEN_TIMEOUT":  # Money moved, but the reply is lost.
+            # ...but in the "accept then timeout" mode the answer arrives too late.
             time.sleep(faults.delay_ms / 1000)
         return answer(row)
 
     @app.get("/sim/upi/status/{rrn}")
+    # Hawk asks: what happened to this RRN?
     def status(rrn: str) -> dict:
         """Status inquiry: what does the network know about this RRN?"""
         if faults.status_down:  # Simulated outage: Hawk must keep the payment PENDING and try later.
@@ -220,23 +240,28 @@ def create_app(dsn: str | None = None, ledger_url: str | None = None, deliver: b
         return answer(row)
 
     @app.post("/sim/upi/void/{rrn}")
+    # Hawk says: if you have not moved this money yet, never do it.
     def void(rrn: str) -> dict:
         """Blocks an RRN forever so a late copy can never land after Hawk refunded the customer."""
         if faults.status_down:
             raise HTTPException(status_code=503, detail="void service down (simulated)")
         row = store.void(rrn)  # Atomic: either our VOID or the earlier payment owns the RRN.
+        # Already cancelled: same answer again.
         if row["status"] == "VOIDED":
             return {"rrn": rrn, "result": "VOIDED"}  # Blocked. Hawk may now reverse safely.
+        # Too late, the money has moved. Hawk must accept that.
         if row["status"] == "SUCCESS":
             return {"rrn": rrn, "result": "ALREADY_SUCCESS"}  # Too late: the money moved. Hawk must post it.
         return {"rrn": rrn, "result": "ALREADY_FAILED"}  # It failed earlier. Hawk may reverse.
 
     @app.post("/sim/admin/faults")
+    # Set the fault rule for the next payments.
     def set_faults(body: FaultsIn) -> dict:
         """Turns a fault rule on (or off with mode NONE)."""
         if body.mode not in MODES:
             raise HTTPException(status_code=422, detail=f"mode must be one of {sorted(MODES)}")
         with faults.lock:  # Change all fields together.
+            # All values change together, under the lock.
             faults.mode = body.mode
             faults.remaining = body.count
             faults.delay_ms = body.delay_ms
@@ -245,6 +270,7 @@ def create_app(dsn: str | None = None, ledger_url: str | None = None, deliver: b
         return {"mode": body.mode, "count": body.count, "delay_ms": body.delay_ms, "status_down": body.status_down}
 
     @app.post("/sim/admin/inward")
+    # A customer of another bank pays one of ours.
     def inward(body: InwardIn) -> dict:
         """Someone at another bank pays a Hawk customer. Delivered to Hawk by the loop above."""
         rrn = "SW" + secrets.token_hex(7).upper()  # The network makes the RRN for inward payments (16 characters).
@@ -252,19 +278,23 @@ def create_app(dsn: str | None = None, ledger_url: str | None = None, deliver: b
         return {"rrn": rrn, "status": "DELIVERING"}
 
     @app.post("/sim/admin/refund")
+    # The other bank gives back an earlier payment.
     def refund(body: RefundIn) -> dict:
         """The other bank returns a successful outward payment as a NEW inward payment."""
         original = store.get(body.original_rrn)
+        # Only a successful outward payment can be given back.
         if original is None or original["direction"] != "OUTWARD" or original["status"] != "SUCCESS":
             raise HTTPException(status_code=409, detail="only a successful outward payment can be refunded")
         rrn = "SW" + secrets.token_hex(7).upper()  # The refund gets its OWN RRN, linked to the original.
         try:
+            # A refund is an ordinary inward payment that names the original RRN.
             store.add_inward(rrn, original["payee"], original["payer"], original["amount_paise"], body.original_rrn)
         except Exception as e:  # The UNIQUE original_rrn refused a second refund.
             raise HTTPException(status_code=409, detail="this payment was already refunded") from e
         return {"rrn": rrn, "status": "DELIVERING", "original_rrn": body.original_rrn}
 
     @app.get("/sim/admin/truth")
+    # What really happened, for the judge. A real bank could never ask this; a simulator can.
     def truth() -> list[dict]:
         """Everything the network knows. The ledger never calls this."""
         return store.truth()
@@ -272,17 +302,20 @@ def create_app(dsn: str | None = None, ledger_url: str | None = None, deliver: b
     # ---- Phase 5: settlement ----------------------------------------------------------
 
     @app.post("/sim/settlement/close")
+    # Make today's settlement file.
     def close_settlement(body: SettlementCloseIn) -> dict:
         """Closes the next cycle and creates its file. Faults (if any) go to the hidden manifest."""
         faults = body.model_dump(exclude={"seed"})  # e.g. {"drop": 2, "delay": 0, ...}
         return store.close_cycle(faults, body.seed)  # Public facts only: cycle, file name, SHA-256.
 
     @app.get("/sim/settlement/files")
+    # Which files are there?
     def settlement_files() -> list[dict]:
         """Which cycles are closed (no file contents)."""
         return store.settlement_files()
 
     @app.get("/sim/settlement/files/{cycle}", response_class=PlainTextResponse)
+    # One file as text.
     def settlement_file(cycle: int) -> str:
         """Downloads one cycle's file, byte for byte the same every time."""
         row = store.settlement_file(cycle)
@@ -291,6 +324,7 @@ def create_app(dsn: str | None = None, ledger_url: str | None = None, deliver: b
         return row["file_text"]
 
     @app.get("/sim/admin/fault-manifest")
+    # The answer key: which mistakes were planted where. Only tests may read it.
     def fault_manifest() -> list[dict]:
         """The answer key for measuring reconciliation. CAREFUL: reconciliation must never call this."""
         return store.fault_manifest()
@@ -298,6 +332,7 @@ def create_app(dsn: str | None = None, ledger_url: str | None = None, deliver: b
     return app
 
 
+# The same short answer format for all calls.
 def answer(row: dict) -> dict:
     """The switch's reply for one row of truth."""
     return {"rrn": row["rrn"], "status": row["status"], "reason": row["reason"]}

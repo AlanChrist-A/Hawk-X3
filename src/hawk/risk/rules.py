@@ -29,5 +29,6 @@ RULES = [
 
 def judge(f: dict[str, float]) -> tuple[float, list[str]]:
     """(score from 0 to 1, the reasons, strongest first)."""
+    # All rules that fit, strongest first. The score is their sum, but never more than 1.
     hits = sorted(((w, reason) for w, reason, test in RULES if test(f)), reverse=True)
     return min(1.0, sum(w for w, _ in hits)), [reason for _, reason in hits]

@@ -12,6 +12,7 @@ Safe to change: add a feature = add one entry in the dict at the end. Then retra
 
 from __future__ import annotations
 
+# bisect finds a place in a sorted list very fast, without looking at every item.
 from bisect import bisect_left, bisect_right
 
 from hawk.risk.simulate import DAY, HOUR, LIMIT, MIN, Account, Payment
@@ -30,12 +31,15 @@ class History:
         self.first_seen: dict[str, float] = {}  # When this account first dealt with each counterparty.
 
     def add(self, p: Payment, me: str) -> None:
+        # Seen from this account: did the money come in or go out? Who is on the other side?
         came_in = p.dst == me
         other = p.src if came_in else p.dst
         at = bisect_right(self.ts, p.ts)  # Normally the end. Live events can arrive a little out of order.
         self.ts.insert(at, p.ts)
         self.rows.insert(at, (came_in, p.amount, other))
+        # Everything after this place must grow by the new amount.
         self.total[at + 1:] = [t + p.amount for t in self.total[at:]]
+        # Remember the first time we met this person.
         if other:
             self.first_seen[other] = min(p.ts, self.first_seen.get(other, p.ts))
 
@@ -45,15 +49,19 @@ def passed_through(day: list[tuple[float, bool, int]]) -> tuple[float, float]:
     The oldest money leaves first. Returns (those paise, their share of everything that came in)."""
     waiting: list[list[float]] = []  # [arrived at, paise still here]
     moved = came = 0.0
+    # Walk through the day, oldest payment first.
     for ts, came_in, amount in day:
+        # Money came in: it waits here.
         if came_in:
             waiting.append([ts, amount])
             came += amount
             continue
+        # Money goes out: take it from the oldest waiting money.
         for w in waiting:
             if amount <= 0:
                 break
             take = min(w[1], amount)
+            # It stayed for less than 30 minutes: it only passed through.
             if ts - w[0] <= QUICK:
                 moved += take
             w[1] -= take
@@ -64,17 +72,21 @@ def passed_through(day: list[tuple[float, bool, int]]) -> tuple[float, float]:
 def features(h: History, account: Account, now: float) -> dict[str, float]:
     """Every number is about the account at `now`. The newest payment (at `now`) is included."""
     end = bisect_right(h.ts, now)  # CAREFUL: the leakage guard. Nothing at or after index `end` may be read.
+    # Where do the last 24 hours and the last hour begin?
     d0, h0 = bisect_left(h.ts, now - DAY, 0, end), bisect_left(h.ts, now - HOUR, 0, end)
     day = h.rows[d0:end]
+    # Split the day into money in and money out: (amount, other person).
     ins = [(a, o) for came_in, a, o in day if came_in]
     outs = [(a, o) for came_in, a, o in day if not came_in]
     in_paise, out_paise = sum(a for a, _ in ins), sum(a for a, _ in outs)
+    # Different people, each counted once. None (another bank) is left out here.
     senders = {o for _, o in ins if o}
     receivers = {o for _, o in outs if o}
     is_new = lambda o: h.first_seen[o] >= now - DAY  # noqa: E731 - first met in the last 24 hours.
     quick, quick_share = passed_through([(t, r[0], r[1]) for t, r in zip(h.ts[d0:end], day)])
     latest = h.rows[end - 1][1] if end else 0
     usual = (h.total[d0] / d0) if d0 else 0.0  # Average payment BEFORE the last 24 hours.
+    # When was the account last used before today?
     last_before = h.ts[d0 - 1] if d0 else max(account.opened, h.records_from)
     return {
         # Velocity: how much, how fast.

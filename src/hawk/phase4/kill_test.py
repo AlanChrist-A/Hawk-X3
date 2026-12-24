@@ -44,6 +44,7 @@ from confluent_kafka import Producer
 from hawk.phase3.kill_test import JAR, LEDGER, OWNER_DSN, Ledger, send_with_retry  # Reuse Phase 3's ledger runner.
 import hawk.phase3.kill_test as phase3
 
+# Folders and addresses.
 ROOT = Path(__file__).resolve().parents[3]
 OUT = ROOT / "data" / "phase4"
 CONNECT = "http://127.0.0.1:8083/connectors/hawk-outbox"
@@ -61,10 +62,12 @@ PAUSE_BETWEEN = 0.2  # CHANGE ME: seconds each client waits between payments (ke
 CATCH_UP_TIMEOUT = 240  # Seconds allowed for Kafka to catch up with Postgres afterwards.
 
 
+# Runs one docker compose command.
 def compose(*args: str) -> None:
     subprocess.run([*COMPOSE, *args], check=True, capture_output=True)
 
 
+# Gives Debezium its settings (again, if necessary).
 def register_connector() -> None:
     """PUT the connector config (create or update), then wait until it and its task are RUNNING."""
     config = {k: v for k, v in json.loads((ROOT / "connect" / "hawk-outbox-connector.json").read_text()).items()
@@ -82,6 +85,7 @@ def register_connector() -> None:
     raise RuntimeError("connector never reached RUNNING")
 
 
+# Is Debezium itself running, and also its task?
 def connector_running() -> bool:
     try:
         s = httpx.get(f"{CONNECT}/status", timeout=5).json()
@@ -92,6 +96,7 @@ def connector_running() -> bool:
     return s["connector"]["state"] == "RUNNING" and bool(s["tasks"]) and s["tasks"][0]["state"] == "RUNNING"
 
 
+# After a crash the task may stay FAILED. Ask for a restart until it runs.
 def heal_connector(restarts: list[str]) -> None:
     """An operator's job after an outage: restart the task if it FAILED (it does not always retry by itself)."""
     deadline = time.time() + 180
@@ -107,6 +112,7 @@ def heal_connector(restarts: list[str]) -> None:
     raise RuntimeError("connector did not recover")
 
 
+# Starts and kills our small checking program.
 class Verifier:
     """Runs verifier.py as a separate process that can be hard-killed."""
 
@@ -129,6 +135,7 @@ class Verifier:
             self.proc.wait(timeout=30)
 
 
+# Sends events with a hole on purpose (1, 2, 2, 4). The verifier must notice that 3 is missing.
 def forge_gap(acct: str) -> list[str]:
     """Sends events with seq 1, 2, 2 (same event twice) and 4 for a fake account. Seq 3 is 'lost'."""
     producer = Producer({"bootstrap.servers": "127.0.0.1:29092"})
@@ -141,6 +148,7 @@ def forge_gap(acct: str) -> list[str]:
     return ids
 
 
+# The whole test.
 def main() -> int:
     if not JAR.exists():
         print(f"missing {JAR}; build it first (see this file's header)")
@@ -150,6 +158,7 @@ def main() -> int:
     ledger = Ledger()
     atexit.register(ledger.stop)  # No orphan ledger if we crash.
     ledger.start()  # First start also runs Flyway V5 (outbox, triggers, CDC login, publication).
+    # Preparations: Debezium, the verifier, accounts.
     register_connector()
     run_id = time.strftime("%Y%m%d-%H%M%S")
     verifier = Verifier(OUT / f"verifier-{run_id}.sqlite", f"hawk-verifier-{run_id}")  # New group = read from the start.
@@ -167,10 +176,12 @@ def main() -> int:
     answered = 0
     answered_while_down = {"connect": 0, "kafka": 0}  # Proof that money keeps moving without Kafka.
     down: set[str] = set()
+    # down = what is broken right now. Payments answered in that time are counted.
     lock = threading.Lock()
     restarts: list[str] = []
     give_up_at = time.time() + 900
 
+    # One payment between two of our customers.
     def one_payment(i: int) -> None:
         nonlocal answered
         a, b = rng.sample(accounts, 2)
@@ -182,10 +193,12 @@ def main() -> int:
             for name in down:
                 answered_while_down[name] += 1
 
+    # Waits until n payments have been answered.
     def wait_for(n: int) -> None:
         while answered < n:
             time.sleep(0.05)
 
+    # The plan: kill Debezium, then Kafka, then the verifier, each for some seconds.
     def chaos() -> None:
         wait_for(KILL_CONNECT_AT)
         compose("kill", "connect")  # Hard kill (SIGKILL). Debezium's saved position is behind.
@@ -211,6 +224,7 @@ def main() -> int:
         time.sleep(DOWN_SECONDS)
         verifier.start()
 
+    # A flag: all kills are done.
     chaos_done = threading.Event()
 
     def chaos_then_flag() -> None:
@@ -219,6 +233,7 @@ def main() -> int:
         finally:
             chaos_done.set()
 
+    # Each thread keeps sending until enough payments are made and the chaos is over.
     def worker(w: int) -> None:
         """Sends payments until at least PAYMENTS are done AND every kill has happened (traffic spans all kills)."""
         i = 0
@@ -227,6 +242,7 @@ def main() -> int:
             i += 1
             time.sleep(PAUSE_BETWEEN)
 
+    # Start the chaos and the payments at the same time.
     chaos_thread = threading.Thread(target=chaos_then_flag)
     chaos_thread.start()
     with ThreadPoolExecutor(max_workers=THREADS) as pool:
@@ -235,11 +251,13 @@ def main() -> int:
     chaos_thread.join()
     heal_connector(restarts)
 
+    # Then the planted hole.
     fake_acct = f"forged-{run_id}"
     forged_ids = forge_gap(fake_acct)
 
     # ---- Wait until the verifier has every outbox event (or time runs out).
     vdb_path = verifier.db_path
+    # Wait until the verifier has seen every event that Postgres has.
     with psycopg.connect(OWNER_DSN) as db:
         deadline = time.time() + CATCH_UP_TIMEOUT
         while True:
@@ -253,6 +271,7 @@ def main() -> int:
                 print(f"NOT CAUGHT UP: outbox {outbox_n}, verifier {seen}")
                 break
             time.sleep(2)
+        # Compare and write the report.
         report = compare(db, vdb_path, accounts, fake_acct, {**answered_while_down, "total": answered}, restarts)
     verifier.stop()
     ledger.stop()
@@ -262,11 +281,14 @@ def main() -> int:
     return 0 if report["passed"] else 1
 
 
+# The judge: Postgres against Kafka.
 def compare(db, vdb_path: Path, accounts: list[str], fake_acct: str, while_down: dict, restarts: list[str]) -> dict:
     problems: list[str] = []
+    # Event ids on both sides.
     outbox_ids = {str(r[0]) for r in db.execute("SELECT id FROM outbox")}
     v = sqlite3.connect(vdb_path)
     kafka_ids = {r[0] for r in v.execute("SELECT event_id FROM events WHERE event_type <> 'test.forged'")}
+    # In Postgres but not in Kafka = lost. The other way round = invented. Both must be empty.
     lost = outbox_ids - kafka_ids
     invented = kafka_ids - outbox_ids
     if lost:
@@ -274,6 +296,7 @@ def compare(db, vdb_path: Path, accounts: list[str], fake_acct: str, while_down:
     if invented:
         problems.append(f"{len(invented)} Kafka events have no outbox row, e.g. {sorted(invented)[:3]}")
 
+    # Holes in the numbering.
     gaps = v.execute("SELECT account_id, expected, got FROM gaps").fetchall()
     healed_gaps = [g for g in gaps if not g[0].startswith("forged-")]  # Out-of-order arrivals that later filled in.
     our_forged = [g for g in gaps if g[0] == fake_acct]
@@ -281,18 +304,22 @@ def compare(db, vdb_path: Path, accounts: list[str], fake_acct: str, while_down:
     open_gaps = v.execute("SELECT account_id, last_seq FROM accounts WHERE paused = 1 AND account_id NOT LIKE 'forged-%'").fetchall()
     if open_gaps:
         problems.append(f"real accounts with OPEN gaps: {open_gaps[:5]}")
+    # Our planted hole must be found, exactly there.
     if our_forged != [(fake_acct, 3, 4)]:
         problems.append(f"deliberate gap not detected as expected 3 got 4: {our_forged}")
+    # Any other problem the verifier wrote down.
     for kind, eid, detail in v.execute("SELECT kind, event_id, detail FROM problems"):
         problems.append(f"{kind}: {detail}")
 
     # Each test account: Kafka's last seq = Postgres's last_seq, and it started at 1.
     for acct in accounts:
+        # The last number of every account must be the same on both sides.
         pg_last = db.execute("SELECT last_seq FROM account_balances WHERE account_id = %s", (acct,)).fetchone()[0]
         row = v.execute("SELECT last_seq, paused, started_midstream FROM accounts WHERE account_id = ?", (acct,)).fetchone()
         if row != (pg_last, 0, 0):
             problems.append(f"account {acct}: postgres last_seq {pg_last}, verifier {row}")
 
+    # Duplicates are allowed. They must only be recognised.
     dups = v.execute("SELECT coalesce(max(n), 0) FROM counters WHERE name = 'duplicates'").fetchone()[0]
     by_topic = dict(v.execute("SELECT topic, count(*) FROM events WHERE event_type <> 'test.forged' GROUP BY topic").fetchall())
     return {

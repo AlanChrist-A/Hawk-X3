@@ -43,14 +43,19 @@ WORDS = {  # Feature -> what an investigator reads. {} is the value.
 def train(t: Table, X: np.ndarray, names: list[str]) -> lgb.Booster:
     """X may have more columns than t.X (the graph features of Phase 11)."""
     rows = split(t)
+    # X = the numbers, second = the answers we know at that time.
     past = lgb.Dataset(X[rows["train"]], t.known(START + TRAIN_END * DAY)[rows["train"]], feature_name=names)
     later = lgb.Dataset(X[rows["validation"]], t.known(START + VAL_END * DAY)[rows["validation"]], reference=past)
+    # At most 500 trees; stop when 50 more bring no improvement.
     return lgb.train(PARAMS, past, 500, valid_sets=[later], callbacks=[lgb.early_stopping(50, verbose=False)])
 
 
 def explain(model: lgb.Booster, row: np.ndarray, top: int = 3) -> list[str]:
     """The features that pushed THIS score up most. pred_contrib = exact SHAP values: each feature's share of the score."""
+    # How much did each feature push this score up or down?
     push = model.predict(row.reshape(1, -1), pred_contrib=True)[0][:-1]  # The last number is the average score, not a feature.
     names = model.feature_name()
+    # The three strongest that pushed it up.
     best = [i for i in np.argsort(-push)[:top] if push[i] > 0]
+    # Put the value into the sentence. Paise are shown as rupees.
     return [WORDS[names[i]].format(row[i] / 100 if "paise" in names[i] else row[i]) for i in best]

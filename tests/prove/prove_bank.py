@@ -33,10 +33,12 @@ from hawk.prove.snapshot import (CLEARING, LOSS, RBI, RECEIVABLE, SUSPENSE, Acco
                                  KafkaMessage, OutboxEvent, Payment, Posting, SettlementFile, SilverEntry,
                                  SilverPayment, SilverPaymentEvent, Snapshot, SwitchTxn, Transition, system_id)
 
+# Two customers, A and B.
 A, B = "aaaaaaaa-0000-0000-0000-00000000000a", "bbbbbbbb-0000-0000-0000-00000000000b"
 T0 = datetime(2026, 12, 5, 18, 29, 40, tzinfo=timezone.utc)  # 23:59:40 in India. Every row gets a later time.
 
 
+# Builds a small, correct bank in memory. The tests then damage it.
 class Builder:
     """Writes rows the way the ledger's triggers would: sequence numbers, balance_after, outbox events."""
 
@@ -44,22 +46,27 @@ class Builder:
         self.s = Snapshot(outbox_since=T0)
         self.n = itertools.count(1)  # For unique ids and increasing times.
         self.currency: str | None = None  # Phase 8: "INR" once "V8" has run (set in tiny_bank).
+        # The bank's own accounts, each with its normal side (D = debit, C = credit).
         for code, side in (("1000", "D"), ("1200", "D"), ("1900", "D"), ("2200", "C"), ("4100", "C"), ("5100", "D")):
             self.s.accounts[system_id(code)] = Account(system_id(code), code, "SYSTEM", side)
         for acct in (A, B):
             self.s.accounts[acct] = Account(acct, None, "CUSTOMER", "C")  # Customer money is a liability.
             self.s.balances[acct] = (0, 0)
 
+    # Every call is a little later than the one before.
     def now(self) -> datetime:
         return T0 + timedelta(seconds=next(self.n))
 
+    # A new unique name each time.
     def uid(self, prefix: str) -> str:
         return f"{prefix}-{next(self.n)}"
 
+    # The usual case: one debit and one credit.
     def journal(self, kind: str, payment_id: str | None, debit: str, credit: str, amount: int) -> str:
         """A two-line journal (most recipes)."""
         return self.journal_lines(kind, payment_id, [("D", debit, amount), ("C", credit, amount)])
 
+    # A journal with any number of lines.
     def journal_lines(self, kind: str, payment_id: str | None, lines: list[tuple[str, str, int]]) -> str:
         jid = self.uid("j")
         self.s.journals[jid] = Journal(jid, payment_id, kind)
@@ -67,16 +74,19 @@ class Builder:
             a = self.s.accounts[acct]
             seq = after = None
             if a.kind != "SYSTEM":  # What the V2 trigger does: bump the balance and the sequence.
+                # Only customer accounts keep a running balance and a line number.
                 bal, last = self.s.balances[acct]
                 bal += amount if side == a.normal_side else -amount
                 seq, after = last + 1, bal
                 self.s.balances[acct] = (bal, seq)
             eid = self.uid("e")
+            # Save the line. Its event follows right after.
             self.s.entries.append(Entry(eid, jid, acct, side, amount, seq, after, self.now()))
             self.s.outbox.append(OutboxEvent(self.uid("ev"), "entries", eid, None, acct, seq,  # The V5/V8 trigger.
                                              currency=self.currency))
         return jid
 
+    # A payment with its whole life: every state it went through.
     def payment(self, pid: str, ptype: str, states: list[str], amount: int, frm: str | None, to: str | None,
                 rrn: str | None = None, key: bool = True) -> None:
         """A payment that went through `states` in order (first = the state it was created in)."""
@@ -93,31 +103,39 @@ class Builder:
             self.s.idempotency.append((f"key-{pid}", pid))
 
 
+# The complete story: deposits, one payment of each kind, a settlement and a correction.
 def tiny_bank() -> Snapshot:
     b = Builder()
     s = b.s
+    # Opening deposits: the money enters the bank.
     b.journal("OPENING_DEPOSIT", None, RBI, A, 10_000)
     b.journal("OPENING_DEPOSIT", None, RBI, B, 5_000)
     b.currency = "INR"  # "Flyway V8" from here on: every later event carries the new optional field.
+    # A pays B inside the bank.
     b.payment("p-onus", "ON_US", ["POSTED"], 1_000, A, B)
     b.journal("ON_US", "p-onus", A, B, 1_000)
+    # A pays someone at another bank, and it works.
     b.payment("p-r1", "OUTWARD", ["PENDING", "POSTED"], 2_000, A, None, "R1")
     b.journal("OUTWARD_DEBIT", "p-r1", A, CLEARING, 2_000)
+    # B tries the same, it is refused, and the money comes back.
     b.payment("p-r2", "OUTWARD", ["PENDING", "REVERSED"], 500, B, None, "R2")
     b.journal("OUTWARD_DEBIT", "p-r2", B, CLEARING, 500)
     b.journal("OUTWARD_REVERSAL", "p-r2", CLEARING, B, 500)
     b.payment("p-r3", "INWARD", ["POSTED"], 700, None, B, "R3", key=False)  # Inward: no idempotency key.
     b.journal("INWARD_CREDIT", "p-r3", RECEIVABLE, B, 700)
+    # What the network remembers.
     s.switch = [SwitchTxn("R1", "OUTWARD", "SUCCESS", 2_000, b.now()), SwitchTxn("R2", "OUTWARD", "FAILED", 500, b.now()),
                 SwitchTxn("R3", "INWARD", "SUCCESS", 700, b.now())]
     # Cycle 1 closes after all three payments.
     s.files = [SettlementFile("sha1", 1, b.now())]
+    # What the settlement file says.
     s.lines = [FileLine("sha1", 1, "R1", "OUTWARD", 2_000), FileLine("sha1", 1, "R3", "INWARD", 700),
                FileLine("sha1", 1, "R9", "OUTWARD", 300)]
     # Settlement: matched out 2,000 in 700; file out 2,300 in 700 -> RBI pays 1,600, suspense takes 300.
     jid = b.journal_lines("SETTLEMENT", None, [("D", CLEARING, 2_000), ("C", RECEIVABLE, 700),
                                                 ("C", RBI, 1_600), ("D", SUSPENSE, 300)])
     s.postings = [Posting(1, "sha1", jid, 2_000, 700, 2_300, 700)]
+    # One line in the file that nobody knows, already written off.
     s.breaks = {"R9": Break("R9", "UNKNOWN_SETTLEMENT", "WRITTEN_OFF")}
     jid = b.journal("ADJUSTMENT", None, LOSS, SUSPENSE, 300)
     s.adjustments = [Adjustment("BRK-R9-UNKNOWN_SETTLEMENT", jid, "5100", "1900", 300)]
@@ -127,6 +145,7 @@ def tiny_bank() -> Snapshot:
     return s
 
 
+# Copies the events into a make-believe Kafka and bronze layer.
 def add_lake(s: Snapshot) -> None:
     """Phase 7: the raw messages behind s.kafka (one partition per topic, offsets 0, 1, 2 ...), one poison
     message at the end of the entries topic, a bronze copy of every message and the DLQ row for the poison."""
@@ -136,17 +155,21 @@ def add_lake(s: Snapshot) -> None:
         off = next_offset.get(k.topic, 0)
         next_offset[k.topic] = off + 1
         msgs.append(KafkaMessage(k.topic, 0, off, f"key-{k.event_id}", f"value-{k.event_id}", None))
+    # Plus one broken message, so that the quarantine is not empty.
     poison_topic = "hawk.ledger.entries.v1"
     off = next_offset.get(poison_topic, 0)
     next_offset[poison_topic] = off + 1
     msgs.append(KafkaMessage(poison_topic, 0, off, "none", "value-of-garbage", "NOT_JSON"))
     s.messages = msgs
     s.kafka_marks = {(t, 0): (0, n) for t, n in next_offset.items()}  # (first kept, end) per partition.
+    # Bronze keeps everything, good and broken.
     s.bronze = [BronzeRow(m.topic, m.partition, m.offset, m.key_fp, m.value_fp, m.reject_reason is None,
                           m.reject_reason) for m in msgs]
+    # dlq = the quarantine for broken events.
     s.dlq = [DlqRow(m.topic, m.partition, m.offset, m.value_fp, m.reject_reason) for m in msgs if m.reject_reason]
 
 
+# Works out the cleaned layer (silver) and the daily totals (gold) in the simplest way.
 def add_silver_gold(s: Snapshot) -> None:
     """Phase 8: silver and gold exactly as a correct pipeline builds them from the published events."""
     entries, journals = {e.id: e for e in s.entries}, s.journals
@@ -166,6 +189,7 @@ def add_silver_gold(s: Snapshot) -> None:
     s.silver_payments = [SilverPayment(p.id, p.type, p.state, p.version, p.amount_paise, p.from_account,
                                        p.to_account, p.rrn, p.created_at, business_date(p.created_at))
                          for p in s.payments.values() if p.id in published]
+    # Three totals: per account, per kind of journal, per payment state.
     move, flow, pays = defaultdict(lambda: [0, 0, 0]), defaultdict(lambda: [set(), 0, 0, 0]), defaultdict(lambda: [0, 0])
     for r in s.silver_entries:
         m, f = move[(r.business_date, r.account_id)], flow[(r.business_date, r.journal_kind)]
@@ -178,6 +202,7 @@ def add_silver_gold(s: Snapshot) -> None:
         w = pays[(p.business_date, p.payment_type, p.state)]
         w[0] += 1
         w[1] += p.amount_paise
+    # Turn the totals into rows.
     s.gold_movement = [GoldMovement(d, a, *v) for (d, a), v in move.items()]
     s.gold_flow = [GoldFlow(d, k, len(v[0]), v[1], v[2], v[3]) for (d, k), v in flow.items()]
     s.gold_payments = [GoldPayments(d, t, st, *v) for (d, t, st), v in pays.items()]

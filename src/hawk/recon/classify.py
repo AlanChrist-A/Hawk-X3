@@ -35,6 +35,7 @@ NO_MONEY = {"FAILED", "REVERSED"}  # Ledger states where, in the end, no money m
 
 
 @dataclass(frozen=True)
+# What OUR books say about a payment.
 class LedgerRec:
     """What Hawk's payments table says."""
     type: str  # OUTWARD or INWARD (from OUR side).
@@ -43,6 +44,7 @@ class LedgerRec:
 
 
 @dataclass(frozen=True)
+# What the network's log says about it.
 class SwitchRec:
     """What the network's log says."""
     direction: str  # OUTWARD or INWARD.
@@ -52,6 +54,7 @@ class SwitchRec:
 
 
 @dataclass(frozen=True)
+# What the settlement file says about it.
 class FileRec:
     """One line of a settlement file."""
     direction: str
@@ -59,6 +62,7 @@ class FileRec:
     cycle: int
 
 
+# The heart of reconciliation: compare the three and give the difference a name.
 def classify(ledger: list[LedgerRec], switch: list[SwitchRec], files: list[FileRec],
              latest_cycle: int) -> tuple[str, str]:
     """Applies the table above to ONE RRN. latest_cycle = newest settlement file imported (0 = none)."""
@@ -66,14 +70,17 @@ def classify(ledger: list[LedgerRec], switch: list[SwitchRec], files: list[FileR
     if len(ledger) > 1 or len(switch) > 1 or len(files) > 1:
         return "DUPLICATE", f"seen {len(ledger)}x in ledger, {len(switch)}x in switch log, {len(files)}x in files"
     led = ledger[0] if ledger else None  # At most one of each now.
+    # The normal case has at most one of each.
     sw = switch[0] if switch else None
     fl = files[0] if files else None
     sw_ok = sw is not None and sw.status == "SUCCESS"  # The network says money moved.
+    # A short sentence with all three opinions, for the person who will look into it.
     said = (f"ledger={led.state if led else 'absent'}, switch={sw.status if sw else 'absent'}, "
             f"file={'cycle ' + str(fl.cycle) if fl else 'absent'}")  # Plain words for the break's detail.
 
     # ---- Hawk has no record of it.
     if led is None:
+        # We have no such payment. Who does?
         if sw_ok:
             return "MISSING_IN_LEDGER", said + ": the network moved money Hawk never recorded"
         if fl is not None:
@@ -90,16 +97,20 @@ def classify(ledger: list[LedgerRec], switch: list[SwitchRec], files: list[FileR
 
     # ---- Hawk says money moved, or is still deciding (PENDING).
     if not sw_ok:
+        # Our books are still waiting.
         if led.state == "PENDING":
             return "TIMING", said + ": payment still PENDING, recovery is deciding"
         return "MISSING_IN_NETWORK", said + ": Hawk posted it, the network has no successful payment"
+    # From here on we do have the payment: compare the amounts.
     if sw.amount_paise != led.amount_paise:
         return "AMOUNT_MISMATCH", said + f": ledger {led.amount_paise} vs switch {sw.amount_paise} paise"
+    # It is in our books, but not in any file.
     if fl is None:
         # Inside the window = it may still come in a later file.
         if sw.expected_cycle is None or latest_cycle < sw.expected_cycle + GRACE_CYCLES:
             return "TIMING", said + ": not settled yet, still inside the window"
         return "MISSING_IN_SETTLEMENT", said + f": expected in cycle {sw.expected_cycle}, still missing after cycle {latest_cycle}"
+    # It is in the file, but with a wrong amount or direction.
     if fl.amount_paise != led.amount_paise or fl.direction != led.type:
         return "AMOUNT_MISMATCH", said + f": ledger {led.type} {led.amount_paise} vs file {fl.direction} {fl.amount_paise} paise"
     if led.state == "PENDING":

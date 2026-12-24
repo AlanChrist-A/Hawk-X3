@@ -27,6 +27,7 @@ import java.util.concurrent.Future; // A handle to a task's result.
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// Start the whole ledger with a real Postgres in Docker (see LedgerSpringTest).
 @LedgerSpringTest
 class PaymentServiceTest {
 
@@ -48,12 +49,15 @@ class PaymentServiceTest {
 
     @Test
     void onUsPaymentPostsOnceWithOneBalancedJournal() {
+        // A new customer for this test only.
         UUID a = customer(50_000);
         UUID b = customer(0);
         PaymentOutcome out = payments.payOnUs(key(), new PaymentRequest("ON_US", a, b, 12_550));
         assertThat(out.replayed()).isFalse(); // First time this key was seen.
         assertThat(out.payment().state()).isEqualTo(PaymentState.POSTED);
+        // These journals were written, in this order, and no others.
         assertThat(out.payment().journals()).extracting(JournalRef::kind).containsExactly("ON_US");
+        // The balance must be exactly right.
         assertThat(balance(a)).isEqualTo(37_450L);
         assertThat(balance(b)).isEqualTo(12_550L);
         long transitions = app.sql("SELECT count(*) FROM payment_transitions WHERE payment_id = ?")
@@ -63,6 +67,7 @@ class PaymentServiceTest {
 
     @Test
     void insufficientFundsSavesAFailedPaymentAndMovesNothing() {
+        // A new customer for this test only.
         UUID a = customer(10_000);
         UUID b = customer(0);
         PaymentOutcome out = payments.payOnUs(key(), new PaymentRequest("ON_US", a, b, 10_001));
@@ -70,22 +75,26 @@ class PaymentServiceTest {
         assertThat(out.payment().failureReason()).isEqualTo("INSUFFICIENT_FUNDS");
         assertThat(out.payment().journals()).isEmpty(); // No money moved, so no journal.
         assertThat(balance(a)).isEqualTo(10_000L);
+        // The balance must be exactly right.
         assertThat(balance(b)).isZero();
     }
 
     @Test
     void blockedSenderCannotPay() {
+        // A new customer for this test only.
         UUID a = customer(10_000);
         UUID b = customer(0);
         app.sql("UPDATE accounts SET status = 'DEBIT_BLOCKED' WHERE id = ?").param(a).update(); // e.g. after a risk alert.
         PaymentOutcome out = payments.payOnUs(key(), new PaymentRequest("ON_US", a, b, 100));
         assertThat(out.payment().state()).isEqualTo(PaymentState.FAILED);
         assertThat(out.payment().failureReason()).isEqualTo("SENDER_NOT_ACTIVE");
+        // The balance must be exactly right.
         assertThat(balance(a)).isEqualTo(10_000L);
     }
 
     @Test
     void sameKeySameBodyReturnsTheSavedResult() {
+        // A new customer for this test only.
         UUID a = customer(10_000);
         UUID b = customer(0);
         String k = key();
@@ -98,10 +107,12 @@ class PaymentServiceTest {
 
     @Test
     void sameKeyDifferentBodyIsRefused() {
+        // A new customer for this test only.
         UUID a = customer(10_000);
         UUID b = customer(0);
         String k = key();
         payments.payOnUs(k, new PaymentRequest("ON_US", a, b, 1_000));
+        // This must fail. If it works, the protection is broken.
         assertThatThrownBy(() -> payments.payOnUs(k, new PaymentRequest("ON_US", a, b, 2_000)))
                 .isInstanceOf(LedgerErrors.KeyReused.class); // 422: the caller reused a key for a different payment.
         assertThat(balance(a)).isEqualTo(9_000L);
@@ -109,8 +120,11 @@ class PaymentServiceTest {
 
     @Test
     void unknownOrSystemAccountsAreRefusedBeforeAnythingIsSaved() {
+        // A new customer for this test only.
         UUID a = customer(10_000);
+        // This must fail. If it works, the protection is broken.
         assertThatThrownBy(() -> payments.payOnUs(key(), new PaymentRequest("ON_US", a, UUID.randomUUID(), 100)))
+                // It must be this kind of error.
                 .isInstanceOf(LedgerErrors.UnknownAccount.class);
         UUID rbi = com.hawkx3.ledger.core.SystemAccount.RBI_SETTLEMENT.id(); // Customers cannot pay the bank's own books.
         assertThatThrownBy(() -> payments.payOnUs(key(), new PaymentRequest("ON_US", a, rbi, 100)))
@@ -120,13 +134,17 @@ class PaymentServiceTest {
     @Test
     void payOnUsAcceptsOnlyOnUs() { // OUTWARD goes through OutwardPaymentService (Phase 3).
         UUID a = customer(10_000);
+        // A new customer for this test only.
         UUID b = customer(0);
+        // This must fail. If it works, the protection is broken.
         assertThatThrownBy(() -> payments.payOnUs(key(), new PaymentRequest("OUTWARD", a, b, 100)))
+                // It must be this kind of error.
                 .isInstanceOf(LedgerErrors.UnsupportedType.class);
     }
 
     @Test
     void samePaymentFired100TimesAtOncePostsExactlyOnce() throws Exception {
+        // A new customer for this test only.
         UUID a = customer(100_000);
         UUID b = customer(0);
         String k = key(); // ONE key shared by all 100 attempts.
@@ -144,6 +162,7 @@ class PaymentServiceTest {
 
     @Test
     void oppositeTransfersInParallelNeverDeadlock() throws Exception {
+        // A new customer for this test only.
         UUID a = customer(1_000_000);
         UUID b = customer(1_000_000);
         List<Callable<PaymentOutcome>> work = new ArrayList<>();
@@ -159,6 +178,7 @@ class PaymentServiceTest {
 
     /** Runs every task on a thread pool and returns the results. Any task error fails the test. */
     static <T> List<T> runAll(List<Callable<T>> tasks, int threads) throws Exception {
+        // Several threads, so that things really happen at the same time.
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         try {
             List<T> out = new ArrayList<>();

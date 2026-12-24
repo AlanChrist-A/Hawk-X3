@@ -69,6 +69,7 @@ LEDGER_ARGS = [
 ]
 
 
+# Starts, kills and stops the Java ledger as a separate program.
 class Ledger:
     """Starts, waits for, and hard-kills the real ledger process.
 
@@ -88,13 +89,16 @@ class Ledger:
         # starts at V7 and later restarts without it, so Flyway applies V8 mid-run).
         self.extra_args: list[str] = list(extra_args or [])
 
+    # Start it and wait until it answers.
     def start(self) -> None:
         if answers():  # Guard 2: the port must be free, or we would be testing someone else's ledger.
             raise RuntimeError(f"something already answers on {LEDGER}; refusing to start a second ledger")
+        # A new log file for each start.
         self.runs += 1
         log = open(OUT / f"ledger-run{self.runs}.log", "w", encoding="utf-8")  # One log file per start.
         self.proc = subprocess.Popen(["java", "-Xmx256m", "-jar", str(JAR), *LEDGER_ARGS, *self.extra_args], stdout=log,
                                      stderr=subprocess.STDOUT)
+        # At most 90 seconds.
         deadline = time.time() + 90
         while time.time() < deadline:
             if self.proc.poll() is not None:  # Guard 3: ours died (for example: port already in use).
@@ -105,22 +109,26 @@ class Ledger:
             time.sleep(0.5)
         raise RuntimeError("ledger did not start; see " + log.name)
 
+    # Kill it hard, like a power cut.
     def kill(self) -> None:
         """CAREFUL: a HARD kill of the whole tree (TerminateProcess on Windows, SIGKILL on Linux). No shutdown hooks run."""
         assert self.proc is not None
         kill_tree(self.proc)
         print(f"ledger KILLED (pid {self.proc.pid} and its children)")
         deadline = time.time() + 15  # Guard 1, checked: the API must really be gone.
+        # Wait until it really no longer answers.
         while answers():
             if time.time() > deadline:
                 raise RuntimeError("the ledger still answers after a hard kill; a child process survived")
             time.sleep(0.2)
 
+    # A normal stop at the end of the test.
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
             kill_tree(self.proc)  # At the very end. A tree kill, so no JVM is left behind (see the class note).
 
 
+# Does the ledger answer?
 def answers() -> bool:
     """True if any ledger answers on LEDGER (a 404 for an unknown account counts as answering)."""
     try:
@@ -129,6 +137,7 @@ def answers() -> bool:
         return False
 
 
+# On Windows a program may have children; kill all of them.
 def kill_tree(proc: subprocess.Popen) -> None:
     """CAREFUL: hard-kills proc AND every process it started. Waits until proc itself is gone."""
     if os.name == "nt":
@@ -139,12 +148,14 @@ def kill_tree(proc: subprocess.Popen) -> None:
     proc.wait(timeout=30)
 
 
+# What a phone does: send, and if there is no answer, send again with the SAME key.
 def send_with_retry(client: httpx.Client, key: str, body: dict, give_up_at: float) -> dict:
     """
     Sends one payment, retrying with the SAME key through crashes and restarts.
     This is what a well-behaved caller does: a lost reply is never a reason to change the key.
     """
     while time.time() < give_up_at:
+        # Any network error means "no answer yet".
         try:
             r = client.post(f"{LEDGER}/v1/payments", json=body, headers={"Idempotency-Key": key}, timeout=10)
             if r.status_code in (200, 201, 202):
@@ -159,18 +170,22 @@ def send_with_retry(client: httpx.Client, key: str, body: dict, give_up_at: floa
     raise RuntimeError(f"payment with key {key} never got an answer")
 
 
+# The whole test.
 def main() -> int:
+    # Without the built program there is nothing to test.
     if not JAR.exists():
         print(f"missing {JAR}; build it first (see this file's header)")
         return 2
     OUT.mkdir(parents=True, exist_ok=True)
     httpx.get(f"{SWITCH}/healthz", timeout=3).raise_for_status()  # The switch must be up.
+    # Start the ledger.
     ledger = Ledger()
     ledger.start()
     rng = random.Random(7)  # Seeded random choices (thread timing still makes each run a little different).
 
     # ---- Accounts (opening deposits are simulated money).
     accounts = []
+    # Open the customers.
     for i in range(ACCOUNTS):
         r = httpx.post(f"{LEDGER}/v1/accounts", json={"name": f"kill test {i}", "kind": "CUSTOMER",
                                                       "openingDepositPaise": OPENING_PAISE})
@@ -181,14 +196,18 @@ def main() -> int:
     httpx.post(f"{SWITCH}/sim/admin/faults", json={"mode": "CHAOS", "count": -1, "delay_ms": 3000, "seed": 7}).raise_for_status()
 
     answered = 0  # Payments that got any answer so far.
+    # lock protects the counter; killed tells the others that the kill has happened.
     lock = threading.Lock()
     killed = threading.Event()
+    # All keys we have sent. In the end each must have made exactly one payment.
     keys: list[str] = []
     give_up_at = time.time() + 600
 
+    # One payment by one customer.
     def one_payment(i: int) -> None:
         nonlocal answered
         key = f"kill-{uuid.uuid4()}"
+        # Lists and counters are shared by many threads, so change them only under the lock.
         with lock:
             keys.append(key)
         body = {"type": "OUTWARD", "fromAccount": rng.choice(accounts), "amountPaise": rng.randint(100, 5_000),
@@ -198,6 +217,7 @@ def main() -> int:
         with lock:
             answered += 1
 
+    # Waits for enough answers, then pulls the plug.
     def killer() -> None:
         """Waits for KILL_AFTER answers, then kills the ledger mid-traffic and restarts it."""
         while answered < KILL_AFTER:
@@ -205,14 +225,17 @@ def main() -> int:
         ledger.kill()
         killed.set()
         time.sleep(DOWN_SECONDS)  # Dead for a while: clients and the switch keep retrying.
+        # Four seconds later it starts again.
         ledger.start()
 
     killer_thread = threading.Thread(target=killer)
     killer_thread.start()
     inward_rrns = []
+    # Many threads send payments at the same time.
     with ThreadPoolExecutor(max_workers=THREADS) as pool:
         futures = [pool.submit(one_payment, i) for i in range(OUTWARD)]
         for i in range(INWARD):  # Inward payments arrive through the switch, during the chaos and the outage.
+            # Meanwhile money also comes in from other banks.
             r = httpx.post(f"{SWITCH}/sim/admin/inward", json={"to_account": rng.choice(accounts),
                                                                "amount_paise": rng.randint(100, 5_000)})
             inward_rrns.append(r.json()["rrn"])
@@ -225,6 +248,7 @@ def main() -> int:
 
     # ---- Wait for recovery and delivery to finish everything.
     deadline = time.time() + SETTLE_TIMEOUT
+    # Wait until nothing is open any more: no PENDING payment and no delivery on the way.
     with psycopg.connect(OWNER_DSN) as db:
         while True:
             pending = db.execute("SELECT count(*) FROM payments WHERE state = 'PENDING'").fetchone()[0]
@@ -235,25 +259,30 @@ def main() -> int:
                 print(f"NOT SETTLED: {pending} pending, {delivering} delivering")
                 break
             time.sleep(1)
+        # Now compare the ledger with what the network knows.
         report = verify(db, accounts, keys, inward_rrns)
     ledger.stop()
+    # Write and print the report.
     (OUT / "kill_report.json").write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
     print("PASSED" if report["passed"] else "FAILED")
     return 0 if report["passed"] else 1
 
 
+# The judge of this test.
 def verify(db: psycopg.Connection, accounts: list[str], keys: list[str], inward_rrns: list[str]) -> dict:
     """Every check from the file header, using only SQL and the switch's truth."""
     truth = {t["rrn"]: t for t in httpx.get(f"{SWITCH}/sim/admin/truth").json()}
     problems: list[str] = []
 
+    # 1. Nothing may still be waiting.
     pending = db.execute("SELECT count(*) FROM payments WHERE state = 'PENDING'").fetchone()[0]
     if pending:
         problems.append(f"{pending} payments still PENDING")
     # H4: each key we used links to at most one payment, and each was answered.
     key_rows = db.execute("SELECT count(*), count(DISTINCT payment_id) FROM idempotency_keys WHERE key = ANY(%s)",
                           (keys,)).fetchone()
+    # 2. Every key made exactly one payment.
     if key_rows[0] != len(keys) or key_rows[1] != len(keys):
         problems.append(f"keys: {len(keys)} sent, {key_rows[0]} saved, {key_rows[1]} distinct payments")
 
@@ -266,6 +295,7 @@ def verify(db: psycopg.Connection, accounts: list[str], keys: list[str], inward_
                       " AND (from_account = ANY(%s::uuid[]) OR to_account = ANY(%s::uuid[]))",
                       (accounts, accounts)).fetchall()
     states = {"agree": 0}
+    # 3. For each RRN: did the money move for us, and did it move for the network? Both must say the same.
     for rrn, ptype, state in rows:
         t = truth.get(rrn)
         network_moved = t is not None and t["status"] == "SUCCESS"
@@ -277,6 +307,7 @@ def verify(db: psycopg.Connection, accounts: list[str], keys: list[str], inward_
         states[f"{ptype} {state}"] = states.get(f"{ptype} {state}", 0) + 1
     ours = {r[0] for r in rows}
     for rrn, t in truth.items():  # Money the network moved for our accounts that Hawk never recorded?
+        # Skip rows of other tests.
         if t.get("payer") not in accounts and t.get("payee") not in accounts:
             continue  # Not this run's traffic (see the note above).
         if t["status"] == "SUCCESS" and rrn not in ours:
@@ -284,6 +315,7 @@ def verify(db: psycopg.Connection, accounts: list[str], keys: list[str], inward_
 
     # Each account's balance = what the switch's truth says (opening - outward SUCCESS + inward SUCCESS).
     for acct in accounts:
+        # 4. Work out each balance from the network's truth alone, and compare it with ours.
         expected = OPENING_PAISE
         for t in truth.values():
             if t["status"] != "SUCCESS":
@@ -300,16 +332,19 @@ def verify(db: psycopg.Connection, accounts: list[str], keys: list[str], inward_
     debits, credits = db.execute(
         "SELECT coalesce(sum(amount_paise) FILTER (WHERE side='D'),0), coalesce(sum(amount_paise) FILTER (WHERE side='C'),0) FROM ledger_entries"
     ).fetchone()
+    # 5. All debits equal all credits.
     if debits != credits:
         problems.append(f"H1: debits {debits} != credits {credits}")
     wrong = db.execute("""SELECT count(*) FROM account_balances b WHERE b.balance_paise <>
                           (SELECT coalesce(sum(CASE WHEN e.side='C' THEN e.amount_paise ELSE -e.amount_paise END),0)
                            FROM ledger_entries e WHERE e.account_id = b.account_id)""").fetchone()[0]
+    # 6. Stored balances equal the sum of their lines.
     if wrong:
         problems.append(f"H7: {wrong} balances differ from their entries")
 
     # Payments recovery had to look at (the live call did not finish them): lost replies, crashes, timeouts.
     recovered = db.execute("SELECT count(*) FROM payments WHERE recovery_attempts > 0 AND state <> 'PENDING'").fetchone()[0]
+    # How often did VOID save us? Good to know, not a condition.
     voids = db.execute("SELECT count(*) FROM payments WHERE failure_reason = 'VOIDED'").fetchone()[0]
     return {
         "passed": not problems,

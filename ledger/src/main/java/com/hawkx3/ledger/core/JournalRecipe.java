@@ -25,33 +25,42 @@ public record JournalRecipe(String kind, List<JournalLine> lines) {
     public JournalRecipe { // Runs on every creation, including the factories below.
         lines = List.copyOf(lines); // Immutable copy, so nobody can add an unbalanced line later.
         if (lines.size() < 2) { // Double-entry needs at least one debit and one credit.
+            // Stop here: a journal that breaks the rule must never exist, not even in memory.
             throw new IllegalArgumentException("H1 violated: a journal needs at least 2 lines, got " + lines.size());
         }
         long debits = sum(lines, DEBIT); // Total of debit lines.
         long credits = sum(lines, CREDIT); // Total of credit lines.
         if (debits != credits) { // CAREFUL: H1, the core rule of double-entry.
+            // The message shows both totals, so the bug is easy to find.
             throw new IllegalArgumentException("H1 violated: " + kind + " debits " + debits + " != credits " + credits);
         }
     }
 
     /** Adds up one side. Math.addExact fails loudly on overflow instead of wrapping. */
     private static long sum(List<JournalLine> lines, Side side) {
+        // Whole paise, starting from zero.
         long total = 0;
+        // Walk over every line of the journal...
         for (JournalLine l : lines) {
+            // ...and add only the lines of the side we were asked for.
             if (l.side() == side) total = Math.addExact(total, l.amount().paise());
         }
+        // The total of that side, in paise.
         return total;
     }
 
     public long totalDebits() { return sum(lines, DEBIT); } // Used by tests and reports.
 
+    // The credit total. By rule H1 it is always equal to the debit total.
     public long totalCredits() { return sum(lines, CREDIT); }
 
     /** Shared builder for the common two-line recipe: debit one account, credit another. */
     private static JournalRecipe pair(String kind, UUID debitAccount, UUID creditAccount, Money amount) {
         if (debitAccount.equals(creditAccount)) { // Moving money to the same account changes nothing.
+            // Paying yourself would look like a movement but change nothing.
             throw new IllegalArgumentException(kind + ": debit and credit account must differ");
         }
+        // Exactly two lines with the same amount, so the two sides are always equal.
         return new JournalRecipe(kind, List.of(
                 new JournalLine(debitAccount, DEBIT, amount),
                 new JournalLine(creditAccount, CREDIT, amount)));
@@ -61,31 +70,37 @@ public record JournalRecipe(String kind, List<JournalLine> lines) {
 
     /** Simulated opening deposit. DR 1000 RBI Settlement, CR customer. */
     public static JournalRecipe openingDeposit(UUID customer, Money amount) {
+        // The bank's own cash at RBI goes up (DR); what we owe the customer goes up (CR).
         return pair("OPENING_DEPOSIT", SystemAccount.RBI_SETTLEMENT.id(), customer, amount);
     }
 
     /** Payment inside our bank. DR sender, CR receiver. */
     public static JournalRecipe onUs(UUID sender, UUID receiver, Money amount) {
+        // DR sender: we owe them less. CR receiver: we owe them more. No money leaves the bank.
         return pair("ON_US", sender, receiver, amount);
     }
 
     /** Outward UPI payment, first step. DR sender, CR 2200 Outward Clearing (now owed to the network). */
     public static JournalRecipe outwardDebit(UUID sender, Money amount) {
+        // The customer's money is taken now and parked in 2200 until the network settles.
         return pair("OUTWARD_DEBIT", sender, SystemAccount.UPI_OUTWARD_CLEARING.id(), amount);
     }
 
     /** Outward payment reversed: the exact mirror. DR 2200 Outward Clearing, CR sender. */
     public static JournalRecipe outwardReversal(UUID sender, Money amount) {
+        // The exact opposite of outwardDebit: the payment failed, so the customer gets it back.
         return pair("OUTWARD_REVERSAL", SystemAccount.UPI_OUTWARD_CLEARING.id(), sender, amount);
     }
 
     /** Inward UPI payment. DR 1200 Inward Receivable (the other bank owes us), CR receiver. */
     public static JournalRecipe inwardCredit(UUID receiver, Money amount) {
+        // The other bank owes us this (1200) until settlement; our customer has it already.
         return pair("INWARD_CREDIT", SystemAccount.UPI_INWARD_RECEIVABLE.id(), receiver, amount);
     }
 
     /** Refund inside our bank. DR merchant, CR customer. */
     public static JournalRecipe onUsRefund(UUID merchant, UUID customer, Money amount) {
+        // The original receiver pays the original sender back.
         return pair("ON_US_REFUND", merchant, customer, amount);
     }
 
@@ -94,6 +109,7 @@ public record JournalRecipe(String kind, List<JournalLine> lines) {
      * linked to the original. DR 1200 Inward Receivable, CR original sender.
      */
     public static JournalRecipe outwardRefund(UUID originalSender, Money amount) {
+        // A refund arrives like any inward payment: the network owes us, our customer is credited.
         return pair("OUTWARD_REFUND", SystemAccount.UPI_INWARD_RECEIVABLE.id(), originalSender, amount);
     }
 
@@ -104,15 +120,19 @@ public record JournalRecipe(String kind, List<JournalLine> lines) {
      * If more came in than went out, the net is a DEBIT to 1000 instead (money arrives at RBI).
      */
     public static JournalRecipe settlement(Money outwardTotal, Money inwardTotal) {
+        // The lines are collected here one by one.
         List<JournalLine> lines = new ArrayList<>();
         lines.add(new JournalLine(SystemAccount.UPI_OUTWARD_CLEARING.id(), DEBIT, outwardTotal)); // Clear what we owed.
         lines.add(new JournalLine(SystemAccount.UPI_INWARD_RECEIVABLE.id(), CREDIT, inwardTotal)); // Clear what we were owed.
         long net = outwardTotal.paise() - inwardTotal.paise(); // Positive = we pay out; negative = we receive.
         if (net > 0) { // We owed more: money leaves our RBI account.
+            // CREDIT on an asset account means it goes down: we paid.
             lines.add(new JournalLine(SystemAccount.RBI_SETTLEMENT.id(), CREDIT, Money.ofPaise(net)));
         } else if (net < 0) { // We were owed more: money arrives in our RBI account.
+            // DEBIT on an asset account means it goes up: we received. -net makes the amount positive.
             lines.add(new JournalLine(SystemAccount.RBI_SETTLEMENT.id(), DEBIT, Money.ofPaise(-net)));
         } // net == 0: no RBI line, because Money cannot be zero and nothing moves.
+        // The constructor checks once more that debits equal credits.
         return new JournalRecipe("SETTLEMENT", lines);
     }
 
@@ -136,9 +156,11 @@ public record JournalRecipe(String kind, List<JournalLine> lines) {
      */
     public static JournalRecipe settlementCycle(long matchedOut, long matchedIn, long fileOut, long fileIn) {
         if (matchedOut < 0 || matchedIn < 0 || fileOut < 0 || fileIn < 0) { // Totals are never negative.
+            // A negative total means the file or our matching is broken. Post nothing.
             throw new IllegalArgumentException("settlement totals must not be negative");
         }
         if (matchedOut > fileOut || matchedIn > fileIn) { // Matched lines are a part of the file's lines.
+            // We cannot match more money than the file contains.
             throw new IllegalArgumentException("matched totals cannot exceed the file's totals");
         }
         List<JournalLine> lines = new ArrayList<>(); // Built line by line; zero amounts are left out.
@@ -158,7 +180,9 @@ public record JournalRecipe(String kind, List<JournalLine> lines) {
      * suspense; they never touch a customer's account (that would need a real payment).
      */
     public static JournalRecipe adjustment(SystemAccount debit, SystemAccount credit, Money amount) {
+        // Neither side is suspense: then this is not a correction, so refuse it.
         if (debit != SystemAccount.RECON_SUSPENSE && credit != SystemAccount.RECON_SUSPENSE) {
+            // The message says exactly which account must be used.
             throw new IllegalArgumentException("an adjustment must debit or credit 1900 RECON_SUSPENSE");
         }
         return pair("ADJUSTMENT", debit.id(), credit.id(), amount); // pair() also refuses debit == credit.
@@ -166,12 +190,15 @@ public record JournalRecipe(String kind, List<JournalLine> lines) {
 
     /** Adds one line if the amount is above zero (Money cannot hold zero). */
     private static void addLine(List<JournalLine> lines, UUID account, Side side, long paise) {
+        // Zero means "nothing on this line", so no line is added.
         if (paise > 0) lines.add(new JournalLine(account, side, Money.ofPaise(paise)));
     }
 
     /** Positive = DEBIT that amount, negative = CREDIT it, zero = no line. */
     private static void addSigned(List<JournalLine> lines, UUID account, long signedPaise) {
+        // Above zero: a debit line.
         if (signedPaise > 0) addLine(lines, account, DEBIT, signedPaise);
+        // Below zero: a credit line; the minus sign turns it into a positive amount.
         else if (signedPaise < 0) addLine(lines, account, CREDIT, -signedPaise);
     }
 }
