@@ -35,7 +35,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
+// @Service = business rules live here. Spring makes one object at startup and shares it.
 @Service
+// Payments where both people have an account in our bank.
 public class PaymentService {
 
     private final PaymentRepository paymentsDb; // Payments, keys, locks.
@@ -43,7 +45,9 @@ public class PaymentService {
     private final IdempotencyGate keys; // Idempotency-Key rules.
     private final PaymentViews views; // Reads a payment as the API shows it.
 
+    // Constructor. Spring passes these helpers in at startup (dependency injection); we never create them ourselves.
     public PaymentService(PaymentRepository paymentsDb, LedgerRepository ledger, IdempotencyGate keys, PaymentViews views) {
+        // Keep them in fields, so the methods below can use them.
         this.paymentsDb = paymentsDb;
         this.ledger = ledger;
         this.keys = keys;
@@ -59,24 +63,32 @@ public class PaymentService {
      * @throws LedgerErrors.KeyInProgress the first request with this key is still running (409)
      */
     @Transactional // CAREFUL: everything below commits together or not at all.
+    // The key says WHICH attempt this is; req says WHAT to do.
     public PaymentOutcome payOnUs(String idempotencyKey, PaymentRequest req) {
         // ---- 1. Check the request before touching any data. Client errors are not saved against the key.
         IdempotencyGate.checkKey(idempotencyKey);
         if (!"ON_US".equals(req.type())) { // OUTWARD goes to OutwardPaymentService.
+            // Becomes HTTP 422.
             throw new LedgerErrors.UnsupportedType(req.type());
         }
         Money amount = Money.ofPaise(req.amountPaise()); // H3: throws IllegalArgumentException for <= 0.
+        // Both accounts are needed.
         if (req.fromAccount() == null || req.toAccount() == null) {
+            // Becomes HTTP 400.
             throw new IllegalArgumentException("fromAccount and toAccount are required");
         }
         if (req.payeeVpa() != null) { // An on-us payment has no outside payee.
+            // Becomes HTTP 400.
             throw new IllegalArgumentException("payeeVpa is only for OUTWARD payments");
         }
+        // Paying yourself would lock the same row twice and move nothing.
         if (req.fromAccount().equals(req.toAccount())) {
+            // Becomes HTTP 400.
             throw new IllegalArgumentException("fromAccount and toAccount must differ");
         }
         // Accounts are never deleted (no DELETE right), so checking existence before locking is safe.
         for (UUID id : new UUID[] {req.fromAccount(), req.toAccount()}) {
+            // This also refuses the bank's own accounts, so nobody can pay from the bank's cash.
             if (!ledger.isCustomerOrMerchant(id)) throw new LedgerErrors.UnknownAccount(id);
         }
 
@@ -86,31 +98,43 @@ public class PaymentService {
 
         // ---- 3. Lock both balance rows in id order (deadlock-free), until COMMIT.
         Map<UUID, LockedAccount> locked = paymentsDb.lockInIdOrder(req.fromAccount(), req.toAccount());
+        // The locked row of the person who pays.
         LockedAccount sender = locked.get(req.fromAccount());
+        // The locked row of the person who receives.
         LockedAccount receiver = locked.get(req.toAccount());
 
         // ---- 4. Decide. These checks read the LOCKED rows, so no other payment can change them meanwhile.
         String failure = null; // null = OK to post.
+        // The risk worker may have blocked this account a moment ago.
         if (!"ACTIVE".equals(sender.status())) {
             failure = "SENDER_NOT_ACTIVE"; // DEBIT_BLOCKED or CLOSED accounts cannot send.
+        // The sender is fine. Can the receiver take money?
         } else if ("CLOSED".equals(receiver.status())) {
             failure = "RECEIVER_CLOSED"; // A closed account cannot receive. (DEBIT_BLOCKED can still receive.)
+        // Is there enough money? The row is locked, so this number cannot change before we commit.
         } else if (sender.balancePaise() < amount.paise()) {
             failure = "INSUFFICIENT_FUNDS"; // H6 would refuse it anyway; this gives a clean FAILED payment instead of an error.
         }
+        // No failure reason means the payment is good.
         PaymentState state = failure == null ? PaymentState.POSTED : PaymentState.FAILED;
 
         // ---- 5. Write the payment, its first history row and (if POSTED) the journal.
         UUID paymentId = UUID.randomUUID();
+        // A failed payment is saved too: the customer and support can see what happened.
         paymentsDb.insertPayment(paymentId, "ON_US", req.fromAccount(), req.toAccount(), amount, state, failure);
+        // The first line of its history.
         paymentsDb.insertTransition(paymentId, null, state, failure == null ? "on-us payment posted" : failure);
+        // Money moves only for a POSTED payment.
         if (state == PaymentState.POSTED) {
             ledger.postJournal(paymentId, JournalRecipe.onUs(req.fromAccount(), req.toAccount(), amount)); // One whole, balanced journal.
         }
 
         // ---- 6. Link the key to this payment and save the first answer.
+        // Read it back in the shape the API shows.
         PaymentView view = views.find(paymentId).orElseThrow();
+        // From now on, a retry with this key returns this payment.
         keys.complete(idempotencyKey, view, PaymentOutcome.httpStatus(state));
+        // false = this is new, not a repeat.
         return new PaymentOutcome(view, false);
     }
 
@@ -123,9 +147,12 @@ public class PaymentService {
      * @throws LedgerErrors.RefundNotAllowed not on-us, not POSTED, or the receiver cannot pay it back (422)
      */
     @Transactional // CAREFUL: state move and refund journal commit together, or not at all.
+    // Refunds the whole amount.
     public PaymentView refund(UUID paymentId) {
+        // No such payment: HTTP 404.
         PaymentRow p = paymentsDb.findPayment(paymentId).orElseThrow(() -> new LedgerErrors.UnknownPayment(paymentId));
         if (!"ON_US".equals(p.type())) { // Outward refunds come FROM the other bank, as a new inward payment.
+            // Becomes HTTP 422, with a message that explains what to do instead.
             throw new LedgerErrors.RefundNotAllowed("only ON_US payments can be refunded here; an outward payment is "
                     + "refunded by the other bank and arrives as a new inward payment");
         }
@@ -134,24 +161,33 @@ public class PaymentService {
         // Read the state again AFTER the lock: a refund running at the same time has now finished.
         PaymentRow now = paymentsDb.findPayment(paymentId).orElseThrow();
         if (now.state() == PaymentState.REFUNDED) return views.find(paymentId).orElseThrow(); // Already done.
+        // FAILED or PENDING: there is no money to give back.
         if (now.state() != PaymentState.POSTED) {
+            // Name the current state in the message.
             throw new LedgerErrors.RefundNotAllowed("payment is " + now.state() + ", only POSTED can be refunded");
         }
         LockedAccount payer = locked.get(p.toAccount()); // The original RECEIVER pays the refund.
         LockedAccount payee = locked.get(p.fromAccount()); // The original SENDER gets it back.
+        // A blocked receiver cannot send money, not even as a refund.
         if (!"ACTIVE".equals(payer.status())) throw new LedgerErrors.RefundNotAllowed("receiver account is " + payer.status());
+        // A closed account cannot receive it.
         if ("CLOSED".equals(payee.status())) throw new LedgerErrors.RefundNotAllowed("sender account is CLOSED");
+        // The receiver may have spent the money already.
         if (payer.balancePaise() < p.amountPaise()) throw new LedgerErrors.RefundNotAllowed("receiver has insufficient funds");
 
         paymentsDb.moveState(paymentId, PaymentState.POSTED, PaymentState.REFUNDED, null); // H8 trigger checks the move.
+        // Add a history line.
         paymentsDb.insertTransition(paymentId, PaymentState.POSTED, PaymentState.REFUNDED, "on-us refund");
+        // A NEW journal in the opposite direction. The old one stays untouched.
         ledger.postJournal(paymentId, JournalRecipe.onUsRefund(p.toAccount(), p.fromAccount(), Money.ofPaise(p.amountPaise())));
+        // Return the payment as it is now: REFUNDED.
         return views.find(paymentId).orElseThrow();
     }
 
     /** A payment with its journals, or empty. */
     @Transactional(readOnly = true)
     public Optional<PaymentView> find(UUID id) {
+        // Reads only.
         return views.find(id);
     }
 
@@ -162,11 +198,16 @@ public class PaymentService {
      */
     static String requestHash(PaymentRequest req) {
         String canonical = req.type() + "|" + req.fromAccount() + "|" + req.toAccount() + "|" + req.amountPaise() // Fixed field order.
+                // A null payee adds nothing, so old fingerprints stay valid.
                 + (req.payeeVpa() == null ? "" : "|" + req.payeeVpa());
+        // SHA-256 turns text of any length into 64 hex characters. One changed letter gives a completely different result.
         try {
+            // UTF_8 is named on purpose, so every computer gets the same bytes.
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8));
+            // Bytes to readable hex text.
             return HexFormat.of().formatHex(digest);
         } catch (NoSuchAlgorithmException e) { // Every Java runtime must include SHA-256, so this cannot happen.
+            // Needed only because Java makes us handle this error.
             throw new IllegalStateException(e);
         }
     }

@@ -8,6 +8,7 @@ package com.hawkx3.ledger.service;
 
 import com.hawkx3.ledger.core.PaymentState;
 
+// replayed = true means this request was a repeat and nothing new happened.
 public record PaymentOutcome(PaymentView payment, boolean replayed) {
 
     /**
@@ -17,14 +18,19 @@ public record PaymentOutcome(PaymentView payment, boolean replayed) {
      *   201 Created   anything else (POSTED, FAILED, REFUNDED) - the payment record exists and is final.
      */
     public int httpStatus() {
+        // The code depends only on the payment's state.
         return httpStatus(payment.state());
     }
 
     /** Same mapping, for code that only has the state. */
     public static int httpStatus(PaymentState state) {
+        // A switch over an enum: the compiler complains if a state is forgotten.
         return switch (state) {
+            // 202 Accepted = we took it, but it is not finished yet.
             case PENDING -> 202;
+            // 200 OK = finished: the money went back to the customer.
             case REVERSED -> 200;
+            // 201 Created = a payment was recorded. FAILED is also a result, not a server error.
             case POSTED, FAILED, REFUNDED -> 201;
         };
     }

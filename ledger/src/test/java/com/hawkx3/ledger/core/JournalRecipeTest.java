@@ -24,6 +24,7 @@ class JournalRecipeTest {
 
     @Test
     void onUsPaymentDebitsSenderAndCreditsReceiver() {
+        // Ask the recipe for its lines. No database needed.
         JournalRecipe r = JournalRecipe.onUs(alice, bob, hundred);
         assertThat(r.lines()).containsExactly( // Exactly these two lines, in this order.
                 new JournalLine(alice, DEBIT, hundred), // Bank owes Alice less.
@@ -32,6 +33,7 @@ class JournalRecipeTest {
 
     @Test
     void outwardPaymentMovesMoneyToClearing() {
+        // Ask the recipe for its lines. No database needed.
         JournalRecipe r = JournalRecipe.outwardDebit(alice, hundred);
         assertThat(r.lines()).containsExactly(
                 new JournalLine(alice, DEBIT, hundred),
@@ -40,6 +42,7 @@ class JournalRecipeTest {
 
     @Test
     void reversalMirrorsTheOutwardDebit() {
+        // Ask the recipe for its lines. No database needed.
         JournalRecipe debit = JournalRecipe.outwardDebit(alice, hundred);
         JournalRecipe reversal = JournalRecipe.outwardReversal(alice, hundred);
         for (int i = 0; i < 2; i++) { // Same accounts and amounts, opposite sides.
@@ -81,7 +84,9 @@ class JournalRecipeTest {
         assertThatThrownBy(() -> new JournalRecipe("BAD", List.of( // Rs 100 debit vs Rs 99.99 credit.
                 new JournalLine(alice, DEBIT, hundred),
                 new JournalLine(bob, CREDIT, Money.ofPaise(9_999)))))
+                // It must be this kind of error.
                 .isInstanceOf(IllegalArgumentException.class)
+                // And it must fail for the right reason.
                 .hasMessageContaining("H1");
     }
 

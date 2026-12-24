@@ -30,6 +30,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// Start the whole ledger with a real Postgres in Docker (see LedgerSpringTest).
 @LedgerSpringTest
 class OutboxTest {
 
@@ -48,6 +49,7 @@ class OutboxTest {
 
     @Test
     void everyEntryHasExactlyOneEventAndEveryEventHasItsEntry() {
+        // A new customer for this test only.
         UUID a = customer(50_000);
         UUID b = customer(0);
         pay(a, b, 1_000);
@@ -70,6 +72,7 @@ class OutboxTest {
 
     @Test
     void latestPaymentEventShowsCurrentStateAndVersion() {
+        // A new customer for this test only.
         UUID a = customer(50_000);
         UUID b = customer(0);
         UUID paymentId = pay(a, b, 2_500).payment().id();
@@ -91,6 +94,7 @@ class OutboxTest {
     void eventsCarryCurrencySinceV8() {
         // Phase 8: V8 added ONE optional field to both events. Tests run every migration, so new events have it.
         UUID a = customer(50_000);
+        // A new customer for this test only.
         UUID b = customer(0);
         UUID paymentId = pay(a, b, 700).payment().id();
         List<String> currencies = owner.sql().sql("""
@@ -138,6 +142,7 @@ class OutboxTest {
 
     @Test
     void appCannotForgeEditOrDeleteEvents() {
+        // This login must not be allowed to do this.
         refused("INSERT INTO outbox (aggregatetype, aggregateid, type, payload) VALUES ('entries', 'x', 'fake', '{}')");
         refused("UPDATE outbox SET payload = '{}'");
         refused("DELETE FROM outbox");
@@ -148,6 +153,7 @@ class OutboxTest {
     void evenTheOwnerCannotEditOrDeleteEvents() {
         customer(1_000); // Makes sure at least one event exists.
         assertThatThrownBy(() -> owner.sql().sql("UPDATE outbox SET type = 'x'").update()).hasStackTraceContaining("H2");
+        // This must fail. If it works, the protection is broken.
         assertThatThrownBy(() -> owner.sql().sql("DELETE FROM outbox").update()).hasStackTraceContaining("H2");
         assertThatThrownBy(() -> owner.sql().sql("TRUNCATE outbox").update()).hasStackTraceContaining("H2");
     }
@@ -156,6 +162,7 @@ class OutboxTest {
     void cdcLoginCanStreamAndReadOnlyTheOutbox() {
         JdbcClient sql = owner.sql();
         assertThat(sql.sql("SELECT rolreplication FROM pg_roles WHERE rolname = 'hawk_cdc'").query(Boolean.class).single()).isTrue();
+        // Ask Postgres itself if this login has this right.
         assertThat(sql.sql("SELECT has_table_privilege('hawk_cdc', 'outbox', 'SELECT')").query(Boolean.class).single()).isTrue();
         assertThat(sql.sql("SELECT has_table_privilege('hawk_cdc', 'outbox', 'INSERT')").query(Boolean.class).single()).isFalse();
         assertThat(sql.sql("SELECT has_table_privilege('hawk_cdc', 'ledger_entries', 'SELECT')").query(Boolean.class).single()).isFalse();
@@ -167,7 +174,9 @@ class OutboxTest {
 
     /** Expects a permission error from the app login (not just any error). */
     private void refused(String statement) {
+        // This must fail. If it works, the protection is broken.
         assertThatThrownBy(() -> app.sql(statement).query().listOfRows())
+                // And it must fail for the right reason.
                 .hasStackTraceContaining("permission denied");
     }
 }

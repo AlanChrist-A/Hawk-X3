@@ -1,6 +1,8 @@
 # dashboards.yml - tells Grafana to load every dashboard file in this folder.
 apiVersion: 1
+# Load dashboards from files, so nobody has to click them together.
 providers:
   - name: hawk
     options:
+      # The folder inside the container.
       path: /var/lib/grafana/dashboards

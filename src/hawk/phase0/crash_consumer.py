@@ -34,6 +34,7 @@ from confluent_kafka import Consumer, KafkaError  # Kafka client and its error c
 TOPIC = "phase0.public.phase0_events"
 
 
+# The place where received events are stored: a small SQLite file.
 def open_sink(path: str) -> sqlite3.Connection:
     """Open (or create) the SQLite sink and make sure its tables exist."""
     db = sqlite3.connect(path)  # Opens the file, creating it if missing.
@@ -52,6 +53,7 @@ def open_sink(path: str) -> sqlite3.Connection:
     return db  # Hand the open connection back to the caller.
 
 
+# Reads events from Kafka and saves them until it is told to stop.
 def main() -> int:
     """Consume until Kafka has been quiet for --idle-exit seconds, then exit cleanly."""
     parser = argparse.ArgumentParser(description="Phase 0 crash-test consumer")
@@ -86,6 +88,7 @@ def main() -> int:
 
     assigned_at = None  # When Kafka handed us a partition; None = not yet.
 
+    # Kafka tells us which partitions we may read.
     def on_assign(_consumer, partitions) -> None:
         """Kafka calls this when it gives us partitions to read."""
         nonlocal assigned_at, last_message_at  # Update the outer variables.
@@ -99,6 +102,7 @@ def main() -> int:
     pending = 0  # Messages read since the last commit.
     last_message_at = time.monotonic()  # When we last received anything (monotonic = never jumps back).
 
+    # CAREFUL: first save the data, then tell Kafka "done". The other way round loses events in a crash.
     def flush() -> None:
         """Commit SQLite first, then Kafka. This order is the whole point of the test."""
         nonlocal pending  # We change the outer 'pending' variable.
@@ -118,6 +122,7 @@ def main() -> int:
                     break  # Assume we have caught up, and stop.
                 continue  # Otherwise keep waiting.
             if msg.error():  # Kafka reported a problem instead of a message.
+                # "Nothing new" is not an error.
                 if msg.error().code() in (KafkaError._PARTITION_EOF, KafkaError.UNKNOWN_TOPIC_OR_PART):
                     continue  # Harmless: end of partition, or topic not created yet.
                 raise RuntimeError(str(msg.error()))  # Anything else is a real failure.

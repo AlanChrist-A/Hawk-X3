@@ -27,21 +27,25 @@ from hawk.recon import engine  # The actual work.
 from hawk.recon.fileformat import CorruptFile
 
 ROOT = Path(".local/settlement")  # CHANGE ME: where settlement files live on this laptop.
+# inbox = new files, archive = imported files, rejected = files we refused.
 INBOX, ARCHIVE, REJECTED = ROOT / "inbox", ROOT / "archive", ROOT / "rejected"
 # CAREFUL: the switch is another company's system, so its file names are untrusted input. Only names the
 # switch really makes are allowed: a name like "../../x" would otherwise write outside the inbox.
 SAFE_NAME = re.compile(r"HAWK_SETTLE_\d{4,}\.csv")
 
 
+# Download files we do not have yet.
 def fetch() -> list[str]:
     """Downloads every closed cycle's file that is not already in a folder here."""
     for d in (INBOX, ARCHIVE, REJECTED):
         d.mkdir(parents=True, exist_ok=True)  # Create folders on first use.
     got = []
+    # Ask the switch for its list of files.
     for f in httpx.get(f"{engine.SWITCH_URL}/sim/settlement/files", timeout=30).raise_for_status().json():
         name, cycle = f["file_name"], int(f["cycle"])  # int(): the cycle goes into a URL below.
         if not SAFE_NAME.fullmatch(name):
             raise ValueError(f"the switch sent an unsafe settlement file name: {name!r}")
+        # Have we seen it already, in any of the three folders? Then skip it.
         if any((d / name).exists() for d in (INBOX, ARCHIVE, REJECTED)):
             continue  # Already downloaded before.
         raw = httpx.get(f"{engine.SWITCH_URL}/sim/settlement/files/{cycle}", timeout=30).raise_for_status().content
@@ -50,11 +54,13 @@ def fetch() -> list[str]:
     return got
 
 
+# Check each file and put it into the database.
 def import_inbox() -> list[dict]:
     """Imports every inbox file, oldest cycle first, and moves each one out of the inbox."""
     out = []
     with engine.connect() as db:
         for path in sorted(INBOX.glob("*")):  # Names contain the cycle number, so sorted = cycle order.
+            # A bad file goes to "rejected" with the reason next to it. It never stops the good ones.
             try:
                 result = engine.import_file(db, path.name, path.read_bytes())
                 shutil.move(path, ARCHIVE / path.name)
@@ -66,6 +72,7 @@ def import_inbox() -> list[dict]:
     return out
 
 
+# The commands you can type.
 def main(argv: list[str] | None = None) -> None:
     """argv = the words after the command (None = the real command line). Phase 6: `hawk recon` passes them in."""
     p = argparse.ArgumentParser(prog="hawk.recon", description="Hawk X3 reconciliation (Phase 5)")
@@ -74,6 +81,7 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("import", help="check and import inbox files")
     sub.add_parser("run", help="reconcile and post settlement")
     sub.add_parser("breaks", help="list open breaks with their age")
+    # adjust needs all details, because a person corrects the books here.
     a = sub.add_parser("adjust", help="fix one break with an adjustment journal")
     a.add_argument("rrn")
     a.add_argument("--debit", required=True, help="system account code, e.g. 5100")
@@ -83,6 +91,7 @@ def main(argv: list[str] | None = None) -> None:
     a.add_argument("--write-off", action="store_true", help="mark the break WRITTEN_OFF instead of ADJUSTED")
     args = p.parse_args(argv)
 
+    # Run the chosen command.
     if args.cmd == "fetch":
         result = fetch()
     elif args.cmd == "import":

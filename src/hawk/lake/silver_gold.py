@@ -56,6 +56,7 @@ SCHEMAS = Path("/work/schemas/events")  # Mounted read-only from the repository.
 BUSINESS_TZ = os.environ.get("HAWK_BUSINESS_TZ", "+05:30")  # CHANGE ME: the bank's calendar (India, no DST).
 CHECKPOINT = os.environ.get("HAWK_SILVER_CHECKPOINT", "/lake/checkpoints/silver")  # Silver's bronze position.
 MAX_FILES = os.environ.get("HAWK_SILVER_MAX_FILES", "50")  # CHANGE ME: bronze data files per silver micro-batch.
+# Topics, and the contract file for each.
 ENTRIES_TOPIC, PAYMENTS_TOPIC = "hawk.ledger.entries.v1", "hawk.ledger.payments.v1"
 CONTRACT = {ENTRIES_TOPIC: "ledger.entry.posted.v1.json", PAYMENTS_TOPIC: "payment.state.changed.v1.json"}
 # Legal payment moves (ARCHITECTURE.md 5.4), written again here on purpose: the quality check must not
@@ -65,6 +66,7 @@ LEGAL_MOVES = [(None, "PENDING"), (None, "POSTED"), (None, "FAILED"), ("PENDING"
 
 
 @dataclass(frozen=True)
+# The names of all tables. The self-test uses the same code with other names.
 class Tables:
     """Every table this file touches. The self-test uses a scratch set (namespace hawk.selftest)."""
     bronze: str | None = "hawk.bronze.events"  # None = no bronze to compare with (self-test).
@@ -92,6 +94,7 @@ ENTRY_FIELDS = [("event_id", "STRING"), ("entry_id", "STRING"), ("journal_id", "
                 ("journal_kind", "STRING"), ("payment_id", "STRING"), ("account_id", "STRING"),
                 ("account_seq", "BIGINT"), ("side", "STRING"), ("amount_paise", "BIGINT"),
                 ("balance_after", "BIGINT"), ("trace_id", "STRING")]
+# The columns taken from payment events.
 PAYMENT_FIELDS = [("event_id", "STRING"), ("payment_id", "STRING"), ("payment_type", "STRING"),
                   ("from_state", "STRING"), ("to_state", "STRING"), ("version", "BIGINT"),
                   ("amount_paise", "BIGINT"), ("from_account", "STRING"), ("to_account", "STRING"),
@@ -111,10 +114,12 @@ stats = {"batches": 0, "events_in": 0, "entries_new": 0, "entries_already_there"
          "gold_dates_rebuilt": [], "columns_added": []}
 
 
+# Reads one contract.
 def contract(topic: str) -> dict:
     return json.loads((SCHEMAS / CONTRACT[topic]).read_text())
 
 
+# Contract type -> SQL type.
 def sql_type(rule: dict) -> str:
     """The silver column type for one contract rule. CAREFUL: refuses anything it does not understand."""
     words = rule["type"] if isinstance(rule.get("type"), list) else ([rule["type"]] if "type" in rule else [])
@@ -134,10 +139,13 @@ def create_tables(spark: SparkSession, t: Tables) -> None:
     for name in t.all():
         spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {name.rsplit('.', 1)[0]}")
     cols = lambda fields: ", ".join(f"{n} {ty}" for n, ty in fields)  # noqa: E731
+    # Silver: one clean row per ledger entry.
     spark.sql(f"CREATE TABLE IF NOT EXISTS {t.entries} ({cols(ENTRY_FIELDS)}, {DERIVED}) USING iceberg "
               f"PARTITIONED BY (business_date) TBLPROPERTIES ({PROPS})")
+    # One clean row per payment event.
     spark.sql(f"CREATE TABLE IF NOT EXISTS {t.payment_events} ({cols(PAYMENT_FIELDS)}, {DERIVED}) USING iceberg "
               f"PARTITIONED BY (business_date) TBLPROPERTIES ({PROPS})")
+    # One row per payment with its newest state.
     spark.sql(f"""CREATE TABLE IF NOT EXISTS {t.payments} (
         payment_id STRING, payment_type STRING, state STRING, version BIGINT, amount_paise BIGINT,
         from_account STRING, to_account STRING, rrn STRING, failure_reason STRING, original_payment_id STRING,
@@ -146,6 +154,7 @@ def create_tables(spark: SparkSession, t: Tables) -> None:
         events BIGINT,              -- How many state events silver holds for it.
         updated_at TIMESTAMP        -- occurred_at of its latest event.
     ) USING iceberg TBLPROPERTIES ({PROPS})""")
+    # Gold: small tables with daily totals.
     spark.sql(f"""CREATE TABLE IF NOT EXISTS {t.movement} (
         business_date DATE, account_id STRING, debit_paise BIGINT, credit_paise BIGINT, entries BIGINT,
         rebuilt_at TIMESTAMP) USING iceberg PARTITIONED BY (business_date) TBLPROPERTIES ({PROPS})""")
@@ -156,11 +165,13 @@ def create_tables(spark: SparkSession, t: Tables) -> None:
     spark.sql(f"""CREATE TABLE IF NOT EXISTS {t.daily_payments} (
         business_date DATE, payment_type STRING, state STRING, payments BIGINT, amount_paise BIGINT,
         rebuilt_at TIMESTAMP) USING iceberg PARTITIONED BY (business_date) TBLPROPERTIES ({PROPS})""")
+    # The results of the quality checks.
     spark.sql(f"""CREATE TABLE IF NOT EXISTS {t.quality} (
         run STRING, check_id STRING, title STRING, bad BIGINT, examples STRING, checked_at TIMESTAMP)
         USING iceberg TBLPROPERTIES ({PROPS})""")
 
 
+# Schema evolution: the contract has a new field? Then add a column by itself.
 def evolve(spark: SparkSession, table: str, topic: str, events: DataFrame) -> list[str]:
     """Schema evolution: adds a column for every CONTRACT field that this batch's events carry and the
     table lacks. Returns the columns added. Iceberg only writes new metadata: no data file changes,
@@ -169,6 +180,7 @@ def evolve(spark: SparkSession, table: str, topic: str, events: DataFrame) -> li
     props = contract(topic)["properties"]
     new = [name for name in props if name not in have and name not in NOT_COLUMNS]
     added = []
+    # Only if the new field has really appeared in the data.
     for name in new:
         seen = events.where(f"variant_get(v, '$.{name}', 'variant') IS NOT NULL").limit(1).count()
         if seen:
@@ -185,6 +197,7 @@ def parsed(spark: SparkSession, rows: DataFrame, topic: str, table: str, batch: 
     """The valid events of one topic as silver rows: typed columns, one row per event_id, in the
     table's CURRENT column order (so a newly added column is filled too)."""
     events = rows.where(F.col("topic") == topic)
+    # Turn each JSON event into typed columns, one after the other.
     columns = spark.table(table).schema
     typed = []
     for f in columns:
@@ -194,6 +207,7 @@ def parsed(spark: SparkSession, rows: DataFrame, topic: str, table: str, batch: 
         elif name == "business_date":
             typed.append(F.expr(f"to_date(from_utc_timestamp(try_to_timestamp(variant_get(v, '$.occurred_at', "
                                 f"'string')), '{BUSINESS_TZ}'))").alias(name))
+        # Where the row came from. With this every number can be traced back to one Kafka message.
         elif name == "source_topic":
             typed.append(F.col("topic").alias(name))
         elif name == "source_partition":
@@ -209,16 +223,19 @@ def parsed(spark: SparkSession, rows: DataFrame, topic: str, table: str, batch: 
         else:  # A contract field. CAREFUL: variant_get fails loudly on a wrong type; bronze already checked types.
             ty = "bigint" if f.dataType.simpleString() == "bigint" else "string"
             typed.append(F.expr(f"variant_get(v, '$.{name}', '{ty}')").alias(name))
+    # Now it is an ordinary table.
     out = events.select(*typed)
     # ONE copy per event_id: the earliest Kafka copy wins (a Debezium resend is a later offset).
     first = Window.partitionBy("event_id").orderBy("source_topic", "source_partition", "source_offset")
     return out.withColumn("_n", F.row_number().over(first)).where("_n = 1").drop("_n")
 
 
+# MERGE = insert only rows that are not there yet. A repeated batch therefore adds nothing.
 def merge_new(spark: SparkSession, table: str, src: DataFrame, view: str) -> tuple[int, int]:
     """MERGE the source into the table by event_id, inserting only events it does not have.
     Returns (new rows, rows that were already there). Counting first is only for the report."""
     src = src.persist()
+    # Count what is new.
     total = src.count()
     new = src.join(spark.table(table).select("event_id"), "event_id", "left_anti").count()
     if total:
@@ -231,6 +248,7 @@ def merge_new(spark: SparkSession, table: str, src: DataFrame, view: str) -> tup
     return new, total - new
 
 
+# Works out the newest state of the payments that changed.
 def recompute_payments(spark: SparkSession, t: Tables, payment_ids: list[str]) -> int:
     """silver.payments for these payments, from their WHOLE event history in silver. The highest
     version is the current state, whatever order the events arrived in."""
@@ -260,12 +278,14 @@ def recompute_payments(spark: SparkSession, t: Tables, payment_ids: list[str]) -
     return len(payment_ids)
 
 
+# Builds gold again for the affected DAYS only. Building a day twice gives the same result.
 def rebuild_gold(spark: SparkSession, t: Tables, entry_dates: list[date], payment_dates: list[date],
                  pause: Callable[[str], None]) -> None:
     """Rebuilds the gold rows of the given business dates from silver. Each table is ONE atomic
     overwrite of exactly those dates' rows, so a rerun gives the same result (idempotent)."""
     if entry_dates:
         e = spark.table(t.entries).where(F.col("business_date").isin(entry_dates))
+        # Debits and credits in separate columns.
         debit = F.sum(F.when(F.col("side") == "D", F.col("amount_paise")).otherwise(0))
         credit = F.sum(F.when(F.col("side") == "C", F.col("amount_paise")).otherwise(0))
         (e.groupBy("business_date", "account_id")
@@ -279,6 +299,7 @@ def rebuild_gold(spark: SparkSession, t: Tables, entry_dates: list[date], paymen
           .withColumn("rebuilt_at", F.current_timestamp())
           .writeTo(t.flow).overwrite(F.col("business_date").isin(entry_dates)))
     if payment_dates:
+        # Payments per day, type and state.
         (spark.table(t.payments).where(F.col("business_date").isin(payment_dates))
           .groupBy("business_date", F.col("payment_type"), F.col("state"))
           .agg(F.count("*").alias("payments"), F.sum("amount_paise").alias("amount_paise"))
@@ -286,6 +307,7 @@ def rebuild_gold(spark: SparkSession, t: Tables, entry_dates: list[date], paymen
           .writeTo(t.daily_payments).overwrite(F.col("business_date").isin(payment_dates)))
 
 
+# One batch through silver and gold.
 def silver_batch(df: DataFrame, batch_id: int, t: Tables, batch_name: str,
                  pause: Callable[[str, int, int], None]) -> None:
     """One micro-batch of bronze rows. Safe to run twice for the same batch (see the top of the file)."""
@@ -294,6 +316,7 @@ def silver_batch(df: DataFrame, batch_id: int, t: Tables, batch_name: str,
     # Only events bronze called valid. Poison never reaches silver (it is in the DLQ, P20).
     rows = (df.where("valid AND topic IN ('%s', '%s')" % (ENTRIES_TOPIC, PAYMENTS_TOPIC))
               .withColumn("v", F.expr("parse_json(CAST(value AS STRING))")).persist())
+    # Nothing to do?
     n = rows.count()
     if n == 0:
         rows.unpersist()
@@ -301,6 +324,7 @@ def silver_batch(df: DataFrame, batch_id: int, t: Tables, batch_name: str,
     stats["batches"] += 1
     stats["events_in"] += n
     at = lambda point: pause(point, batch_id, n)  # noqa: E731 - test-only crash points.
+    # Measures how long each step takes.
     steps, last = {}, [time.time()]
 
     def step(name: str) -> None:  # Timing per step, printed at the end (PHASE8_RESULTS.md, speed).
@@ -310,11 +334,13 @@ def silver_batch(df: DataFrame, batch_id: int, t: Tables, batch_name: str,
     step("read")
     # 1. Schema evolution first, so the new column exists before rows that carry it are merged.
     stats["columns_added"] += evolve(spark, t.entries, ENTRIES_TOPIC, rows.where(F.col("topic") == ENTRIES_TOPIC))
+    # New columns first, so the data has a place to go.
     stats["columns_added"] += evolve(spark, t.payment_events, PAYMENTS_TOPIC,
                                      rows.where(F.col("topic") == PAYMENTS_TOPIC))
     step("evolve")
     # 2. Silver entries.
     entries = parsed(spark, rows, ENTRIES_TOPIC, t.entries, batch_name).persist()
+    # Then the ledger entries...
     new, old = merge_new(spark, t.entries, entries, "src_entries")
     stats["entries_new"] += new
     stats["entries_already_there"] += old
@@ -322,16 +348,19 @@ def silver_batch(df: DataFrame, batch_id: int, t: Tables, batch_name: str,
     at("after_silver_entries")  # Test-only: entries merged, payment events not yet.
     # 3. Silver payment events, then the payments they touch.
     pay = parsed(spark, rows, PAYMENTS_TOPIC, t.payment_events, batch_name).persist()
+    # ...then the payment events...
     new, old = merge_new(spark, t.payment_events, pay, "src_payment_events")
     stats["payment_events_new"] += new
     stats["payment_events_already_there"] += old
     step("merge_payment_events")
+    # ...then the payments that changed...
     affected = [r[0] for r in pay.select("payment_id").distinct().collect()]
     stats["payments_recomputed"] += recompute_payments(spark, t, affected)
     step("recompute_payments")
     # 4. Gold: every business date this batch touched. Dates come from the INPUT batch, not from what was
     #    new, so a replay after a crash still rebuilds the dates the first attempt may not have finished.
     entry_dates = sorted({r[0] for r in entries.select("business_date").distinct().collect() if r[0]})
+    # ...and in the end the days that must be built again. A late event can change yesterday.
     payment_dates = []
     if affected:
         spark.createDataFrame([(p,) for p in affected], "payment_id STRING").createOrReplaceTempView("affected")
@@ -342,6 +371,7 @@ def silver_batch(df: DataFrame, batch_id: int, t: Tables, batch_name: str,
     rebuild_gold(spark, t, entry_dates, payment_dates, at)
     step("gold")
     stats["gold_dates_rebuilt"] = sorted({*stats["gold_dates_rebuilt"], *(str(d) for d in entry_dates + payment_dates)})
+    # Give the memory back.
     entries.unpersist()
     pay.unpersist()
     rows.unpersist()
@@ -358,6 +388,7 @@ def quality(spark: SparkSession, t: Tables, run: str) -> list[dict]:
     # Iceberg. The tables are small, so read each ONCE into memory and run all 13 checks on those copies.
     # Bronze only needs three columns; its large `value` bytes are hashed once here.
     cached, real = [], t
+    # Load each table once and keep it in memory for all checks.
     views, counts = {}, {}
     for field_name in ("entries", "payment_events", "payments", "movement", "flow", "daily_payments", "bronze"):
         name = getattr(t, field_name)
@@ -376,6 +407,7 @@ def quality(spark: SparkSession, t: Tables, run: str) -> list[dict]:
     # jobs from several threads). Results are still collected and reported in Q01..Q13 order.
     pool = ThreadPoolExecutor(max_workers=4)
     q = lambda sql: pool.submit(lambda: spark.sql(sql).collect())  # noqa: E731 - a Future of the rows.
+    # The checks run at the same time; their results are collected below.
     pending = []
 
     def check(cid: str, title: str, rows) -> None:
@@ -383,6 +415,7 @@ def quality(spark: SparkSession, t: Tables, run: str) -> list[dict]:
 
     # Each legal move as text, e.g. 'NEW>PENDING' (NEW = created). Text compares cleanly; NULLs would not.
     move = ", ".join(f"'{a or 'NEW'}>{b}'" for a, b in LEGAL_MOVES)
+    # Each check is a query for BAD rows. No rows = passed.
     check("Q01", "every event_id is in silver once",
           q(f"SELECT event_id, count(*) FROM {t.entries} GROUP BY 1 HAVING count(*) > 1 UNION ALL "
             f"SELECT event_id, count(*) FROM {t.payment_events} GROUP BY 1 HAVING count(*) > 1"))
@@ -413,6 +446,7 @@ def quality(spark: SparkSession, t: Tables, run: str) -> list[dict]:
     check("Q08", "every event time was read (no business date is missing)",
           q(f"SELECT event_id FROM {t.entries} WHERE business_date IS NULL UNION ALL "
             f"SELECT event_id FROM {t.payment_events} WHERE business_date IS NULL"))
+    # Gold against silver: the same sums on both sides.
     check("Q09", "gold account movement totals equal silver, per day and account",
           q(f"""SELECT coalesce(g.business_date, s.business_date), coalesce(g.account_id, s.account_id), g.d, s.d, g.c, s.c
                 FROM (SELECT business_date, account_id, debit_paise AS d, credit_paise AS c FROM {t.movement}) g
@@ -439,6 +473,7 @@ def quality(spark: SparkSession, t: Tables, run: str) -> list[dict]:
                   ON g.business_date = s.business_date AND g.payment_type = s.payment_type AND g.state = s.state
                 WHERE NOT (g.n <=> s.n) OR NOT (g.a <=> s.a)"""))
     if t.bronze:  # The self-test has no bronze table.
+        # Silver against bronze: nothing lost, nothing invented.
         check("Q12", "silver holds exactly the valid events bronze holds",
               q(f"""SELECT b.event_id, b.topic, s.event_id FROM
                       (SELECT DISTINCT event_id, topic FROM {t.bronze}) b
@@ -449,12 +484,14 @@ def quality(spark: SparkSession, t: Tables, run: str) -> list[dict]:
         check("Q13", "no event_id arrived twice with different content",
               q(f"SELECT event_id, count(DISTINCT value) FROM {t.bronze} "  # value = its sha-256 here.
                 "GROUP BY 1 HAVING count(DISTINCT value) > 1"))
+    # Collect the results, with at most three examples each.
     results = []
     for cid, title, future in pending:
         bad = future.result()
         results.append({"id": cid, "title": title, "bad": len(bad), "examples": [str(list(r))[:200] for r in bad[:3]]})
     pool.shutdown()
     stats["rows"] = counts
+    # The results are data too: save them.
     rows = [(run, r["id"], r["title"], r["bad"], json.dumps(r["examples"])) for r in results]
     (spark.createDataFrame(rows, "run STRING, check_id STRING, title STRING, bad BIGINT, examples STRING")
           .withColumn("checked_at", F.current_timestamp()).writeTo(real.quality).append())
@@ -473,15 +510,18 @@ def query_id(checkpoint: str = CHECKPOINT) -> str:
     return json.loads(next(line for line in lines if line.startswith("{")))["id"]
 
 
+# One run of silver and gold.
 def catch_up(spark: SparkSession, pause: Callable[[str, int, int, int, str], None], run: str) -> dict:
     """Streams every new bronze commit into silver and gold, then checks quality. Returns a summary."""
     t0 = time.time()
     create_tables(spark, PROD)
 
+    # The same steps for every batch.
     def batch(df: DataFrame, batch_id: int) -> None:
         silver_batch(df, batch_id, PROD, f"{query_id()}:{batch_id}",
                      lambda point, b, n: pause(point, b, n, stats["batches"], CHECKPOINT))
 
+    # Read what is new in bronze.
     stream = (spark.readStream.format("iceberg")
               # CAREFUL: bronze is append-only. If someone rewrote or deleted bronze rows, silver skips that
               # commit instead of failing; prove's P19/P21 then show exactly what is missing.
@@ -495,6 +535,7 @@ def catch_up(spark: SparkSession, pause: Callable[[str, int, int, int, str], Non
              .start())
     query.awaitTermination()
     t1 = time.time()
+    # At the end check everything.
     checks = quality(spark, PROD, run)
     return {**stats, "seconds_stream": round(t1 - t0, 1), "seconds_quality": round(time.time() - t1, 1),
             "quality": checks, "quality_passed": all(c["bad"] == 0 for c in checks),
@@ -510,10 +551,12 @@ def selftest(spark: SparkSession) -> int:
     t = Tables(bronze=None, entries="hawk.selftest.entries", payment_events="hawk.selftest.payment_events",
                payments="hawk.selftest.payments", movement="hawk.selftest.movement", flow="hawk.selftest.flow",
                daily_payments="hawk.selftest.daily_payments", quality="hawk.selftest.quality")
+    # Start with empty test tables.
     for name in t.all():
         spark.sql(f"DROP TABLE IF EXISTS {name} PURGE")  # Leftovers of a crashed earlier self-test.
     create_tables(spark, t)
     today, yesterday = "2026-12-10T12:00:00+05:30", "2026-12-09T23:59:59.999999+05:30"  # Late = yesterday, IST.
+    # Two accounts and small helpers that build events.
     A, B = "acc-a", "acc-b"
     offset = iter(range(10_000))
 
@@ -535,6 +578,7 @@ def selftest(spark: SparkSession) -> int:
                                      "ingest_batch STRING")
 
     no_pause = lambda *a: None  # noqa: E731
+    # A normal payment: two entries.
     e1 = entry("e1", "n1", "j1", "ON_US", A, "D", 500, 1, today)
     e2 = entry("e2", "n2", "j1", "ON_US", B, "C", 500, 1, today)
     batch1 = [e1, e2, (*e1[:2], next(offset), *e1[3:]),  # e1 again at another offset (a Debezium resend)
@@ -547,6 +591,7 @@ def selftest(spark: SparkSession) -> int:
             entry("e6", "n6", "j3", "ON_US", B, "C", 100, 2, today, currency="INR")]
     fails = []
 
+    # Compares and remembers what does not fit.
     def expect(what, got, want):
         ok = got == want
         print(f"  {'ok  ' if ok else 'DIFF'} {what}: {got}" + ("" if ok else f" (expected {want})"))
@@ -556,10 +601,12 @@ def selftest(spark: SparkSession) -> int:
     def rows(table, where="TRUE"):
         return spark.sql(f"SELECT * FROM {table} WHERE {where}").collect()
 
+    # Batch 1: events in the wrong order, one of them twice.
     silver_batch(frame(batch1), 0, t, "selftest:0", no_pause)
     expect("batch 1: entries (a resend kept once, poison skipped)", len(rows(t.entries)), 2)
     expect("batch 1: P1 is POSTED although its creation event has not arrived", rows(t.payments)[0]["state"], "POSTED")
     expect("batch 1: P1 not in gold payments yet (no creation day known)", len(rows(t.daily_payments)), 0)
+    # Count how often the table was written to.
     writes = f"SELECT count(*) FROM {t.entries}.snapshots WHERE summary['added-records'] > 0"
     wrote_before = spark.sql(writes).first()[0]
     silver_batch(frame(batch1), 0, t, "selftest:0", no_pause)  # The SAME batch again, as after a crash.
@@ -567,6 +614,7 @@ def selftest(spark: SparkSession) -> int:
     expect("replay: payment events unchanged", len(rows(t.payment_events)), 1)
     expect("replay: MERGE found every event already there", stats["entries_already_there"] >= 2, True)
     expect("replay: no new rows were written to silver entries", spark.sql(writes).first()[0], wrote_before)
+    # Batch 2: a late event from yesterday, and a new field.
     silver_batch(frame(late), 1, t, "selftest:1", no_pause)
     gold = {(str(r["business_date"]), r["account_id"]): (r["debit_paise"], r["credit_paise"]) for r in rows(t.movement)}
     expect("late event: yesterday's gold row for A was built", gold.get(("2026-12-09", A)), (0, 900))
@@ -576,13 +624,16 @@ def selftest(spark: SparkSession) -> int:
     expect("late creation: P1 now counts on its creation day (yesterday, IST)", str(p1["business_date"]), "2026-12-09")
     dp = [(str(r["business_date"]), r["state"], r["payments"]) for r in rows(t.daily_payments)]
     expect("gold payments: P1 counted once, on yesterday", dp, [("2026-12-09", "POSTED", 1)])
+    # The new column must be there, and empty for the old rows.
     expect("schema evolution: silver gained a currency column", "currency" in spark.table(t.entries).columns, True)
     cur = {r["event_id"]: r["currency"] for r in rows(t.entries)}
     expect("schema evolution: old rows read NULL, new rows INR", (cur["e1"], cur["e5"]), (None, "INR"))
     expect("schema evolution: payment events (no currency sent) left as they were",
            "currency" in spark.table(t.payment_events).columns, False)
+    # All quality checks must pass on the test tables as well.
     bad = [c for c in quality(spark, t, "selftest") if c["bad"]]
     expect("quality checks on the self-test tables", [c["id"] for c in bad], [])
+    # Tidy up the test tables.
     for name in t.all():
         spark.sql(f"DROP TABLE IF EXISTS {name} PURGE")
     print(f"SILVER SELFTEST {'PASSED' if not fails else 'FAILED'}: {len(fails)} problem(s)")

@@ -55,6 +55,7 @@ public class TestcontainersConfiguration {
     /** CAREFUL: test-only password for the switch login (same as db/init/03-switch-db.sql). */
     private static final String SWITCH_PASSWORD = "switch_local_only";
 
+    // Spring makes this object once and shares it.
     @Bean
     Network network() {
         return Network.newNetwork(); // Containers on it reach each other by alias (e.g. "postgres").
@@ -64,6 +65,7 @@ public class TestcontainersConfiguration {
     PostgreSQLContainer postgresContainer(Network network) {
         // CHANGE ME together with versions.env: same Postgres version as the real stack.
         return new PostgreSQLContainer(DockerImageName.parse("postgres:16.16"))
+                // Both containers are in one private network, so they can find each other by name.
                 .withNetwork(network)
                 .withNetworkAliases("postgres"); // The switch connects to postgres:5432.
     }
@@ -84,6 +86,7 @@ public class TestcontainersConfiguration {
                 .withEnv("LEDGER_URL", "http://host.docker.internal:" + LEDGER_PORT) // Back to this test app.
                 .withExtraHost("host.docker.internal", "host-gateway") // Makes that name work on Linux CI too.
                 .withExposedPorts(8090)
+                // Go on only when it really answers.
                 .waitingFor(Wait.forHttp("/healthz").forPort(8090));
     }
 

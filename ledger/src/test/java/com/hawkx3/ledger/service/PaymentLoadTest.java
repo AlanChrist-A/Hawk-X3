@@ -28,6 +28,7 @@ import java.util.concurrent.Callable;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// Start the whole ledger with a real Postgres in Docker (see LedgerSpringTest).
 @LedgerSpringTest
 class PaymentLoadTest {
 

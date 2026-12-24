@@ -31,6 +31,7 @@ TEST_DB = "switch_sim_pytest"  # Dropped and re-created for every test run.
 
 
 @pytest.fixture(scope="session")
+# A throw-away database for these tests.
 def dsn() -> str:
     """A fresh, empty database for this test run."""
     try:
@@ -44,6 +45,7 @@ def dsn() -> str:
 
 
 @pytest.fixture
+# A test client: it calls the app directly, without a network.
 def client(dsn: str):
     """The switch app with the inward delivery loop OFF (there is no ledger in these tests)."""
     app = create_app(dsn=dsn, ledger_url="http://unused", deliver=False)
@@ -52,19 +54,23 @@ def client(dsn: str):
         c.post("/sim/admin/faults", json={"mode": "NONE", "count": 0})  # Leave no fault behind.
 
 
+# A new payment number (RRN).
 def rrn() -> str:
     return "T" + uuid.uuid4().hex[:15].upper()  # A unique test RRN.
 
 
+# Sends one payment.
 def pay(client: TestClient, r: str, amount: int = 1_000) -> dict:
     return client.post("/sim/upi/pay", json={"rrn": r, "payer_account": "acct-1", "payee_vpa": "x@bank",
                                              "amount_paise": amount}).json()
 
 
+# What the simulator itself remembers about it.
 def truth_of(client: TestClient, r: str) -> dict | None:
     return next((row for row in client.get("/sim/admin/truth").json() if row["rrn"] == r), None)
 
 
+# The same number twice: the second time only the old answer comes back.
 def test_same_rrn_is_never_paid_twice(client):
     r = rrn()
     assert pay(client, r)["status"] == "SUCCESS"
@@ -72,10 +78,12 @@ def test_same_rrn_is_never_paid_twice(client):
     assert truth_of(client, r)["amount_paise"] == 1_000  # Still the first amount: one payment.
 
 
+# "I do not know it" is different from "it failed". Mixing them up loses money.
 def test_unknown_rrn_is_not_found_not_failed(client):
     assert client.get(f"/sim/upi/status/{rrn()}").json()["status"] == "NOT_FOUND"
 
 
+# After a void this number can never be paid.
 def test_void_blocks_an_rrn_forever(client):
     r = rrn()
     assert client.post(f"/sim/upi/void/{r}").json()["result"] == "VOIDED"
@@ -84,6 +92,7 @@ def test_void_blocks_an_rrn_forever(client):
     assert truth_of(client, r)["amount_paise"] is None  # No money ever recorded.
 
 
+# Too late for a void: tell the truth about what happened.
 def test_void_after_a_payment_reports_what_really_happened(client):
     ok, declined = rrn(), rrn()
     pay(client, ok)
@@ -93,6 +102,7 @@ def test_void_after_a_payment_reports_what_really_happened(client):
     assert client.post(f"/sim/upi/void/{declined}").json()["result"] == "ALREADY_FAILED"
 
 
+# The payment is slow, and the void overtakes it. The void must win.
 def test_a_late_payment_never_beats_a_void(client):
     r = rrn()
     client.post("/sim/admin/faults", json={"mode": "LATE", "count": 1, "delay_ms": 800})
@@ -104,18 +114,21 @@ def test_a_late_payment_never_beats_a_void(client):
     assert truth_of(client, r)["status"] == "VOIDED"  # ...and is refused: no money moved.
 
 
+# "Fail once" means exactly once.
 def test_fault_count_is_used_up(client):
     client.post("/sim/admin/faults", json={"mode": "DECLINE", "count": 1})
     assert pay(client, rrn())["status"] == "FAILED"  # The one declined payment.
     assert pay(client, rrn())["status"] == "SUCCESS"  # Back to normal.
 
 
+# 503 = I cannot answer now. The bank must wait, not guess.
 def test_status_down_answers_503(client):
     client.post("/sim/admin/faults", json={"mode": "NONE", "count": 0, "status_down": True})
     assert client.get(f"/sim/upi/status/{rrn()}").status_code == 503
     assert client.post(f"/sim/upi/void/{rrn()}").status_code == 503
 
 
+# A refund only once, and only for a payment that worked.
 def test_refund_only_once_and_only_for_success(client):
     ok, declined = rrn(), rrn()
     pay(client, ok, amount=4_200)

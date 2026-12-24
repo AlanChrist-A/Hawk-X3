@@ -20,6 +20,7 @@ package com.hawkx3.ledger.core;
 
 import java.time.Duration; // A length of time, e.g. 60 seconds.
 
+// Pure logic: no database, no network, no clock. That makes every case easy to test.
 public final class RecoveryDecision {
     private RecoveryDecision() {} // Holder for static methods only.
 
@@ -50,6 +51,7 @@ public final class RecoveryDecision {
 
     /** After a VOID, the RRN's fate is final, so POST or REVERSE is always known. */
     public static Action afterVoid(VoidResult result) {
+        // The answer to our VOID (cancel) request decides how the payment ends.
         return switch (result) {
             case VOIDED, ALREADY_FAILED -> Action.REVERSE; // Blocked, or it failed: no money moved on the network.
             case ALREADY_SUCCESS -> Action.POST; // It landed before our VOID: the money moved.

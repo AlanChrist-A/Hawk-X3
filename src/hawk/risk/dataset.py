@@ -23,12 +23,14 @@ import numpy as np
 from hawk.risk.features import History, features
 from hawk.risk.simulate import DAY, HELD_OUT, START, TRAIN_END, VAL_END, World, simulate
 
+# Where big, rebuildable files go (not in git).
 CACHE = Path("data/risk")
 LOCK = Path(__file__).with_name("lock.json")  # Written once, before any model existed.
 REPORT_DELAY = 4 * DAY  # CHANGE ME: average time until a victim's complaint reaches the bank.
 NEVER_REPORTED = 0.10  # CHANGE ME: share of attacks nobody ever reports.
 
 
+# A dataclass writes __init__ for us. All arrays have the same length: one entry per row.
 @dataclass
 class Table:
     names: list[str]  # Feature names, one per column of X.
@@ -42,15 +44,18 @@ class Table:
 
     @property
     def day(self) -> np.ndarray:
+        # Which day (0 to 59) each row belongs to.
         return ((self.ts - START) // DAY).astype(int)
 
     def known(self, at: float) -> np.ndarray:
         """The labels the bank has at time `at`."""
+        # 1 if the complaint has arrived by then, otherwise 0.
         return (self.reported_at <= at).astype(int)
 
 
 def locked_world() -> World:
     """The one agreed bank. CAREFUL: refuses to run if the simulator no longer makes the locked data."""
+    # Make the data again from the seed and compare the fingerprint.
     lock = json.loads(LOCK.read_text())
     world = simulate(lock["seed"])
     if world.fingerprint() != lock["fingerprint"]:
@@ -63,6 +68,7 @@ def write_lock(seed: int = 7) -> None:
     if LOCK.exists():
         raise RuntimeError(f"{LOCK} already exists; the test period must not be chosen twice")
     world = simulate(seed)
+    # Write down everything that must not change later.
     LOCK.write_text(json.dumps({
         "lock": 2, "why": "lock 1 was too easy: honest customers almost never received large sums (Decision 0011, section 3)",
         "seed": seed, "train_days": [0, TRAIN_END - 1], "validation_days": [TRAIN_END, VAL_END - 1],
@@ -72,11 +78,14 @@ def write_lock(seed: int = 7) -> None:
 
 def table(world: World) -> Table:
     """build(), remembered on disk. The key covers the data AND the code, so a stale table is never used."""
+    # The code itself is part of the key: change it, and the table is built again.
     code = b"".join(Path(__file__).with_name(f).read_bytes() for f in ("simulate.py", "features.py", "dataset.py"))
     path = CACHE / f"table-{hashlib.sha256(world.fingerprint().encode() + code).hexdigest()[:16]}.npz"
+    # Built before with the same code? Load it.
     if path.exists():
         saved = np.load(path)
         return Table(saved["names"].tolist(), *(saved[f.name] for f in fields(Table)[1:]))
+    # Otherwise build it (slow) and save it.
     t = build(world)
     CACHE.mkdir(parents=True, exist_ok=True)
     for old in CACHE.glob("table-*.npz"):
@@ -87,22 +96,32 @@ def table(world: World) -> Table:
 
 def build(world: World) -> Table:
     rng = random.Random(99)  # Its own seed, so the labels do not disturb the simulator's random numbers.
+    # payment id -> the attack it belongs to.
     owner = {p: a for a in world.attacks for p in a.payments}
+    # About one attack in ten is never reported.
     silent = {a.id for a in world.attacks if rng.random() < NEVER_REPORTED}
+    # One History per account.
     books: dict[str, History] = {}
     X, meta = [], []
     for p in world.payments:
         attack = owner.get(p.id)
+        # When does the bank hear about it? A random delay, or never.
         complaint = p.ts + rng.expovariate(1 / REPORT_DELAY) if attack and attack.id not in silent else float("inf")
+        # A payment touches up to two of our customers: the payer and the receiver.
         for me in (p.src, p.dst):
             if me is None or world.accounts[me].kind != "CUSTOMER":
                 continue  # Shops are paid by many strangers all day; they are not scored.
+            # setdefault = get it, or make a new one the first time.
             book = books.setdefault(me, History(START))
             book.add(p, me)
+            # How does this customer look right after this payment?
             f = features(book, world.accounts[me], p.ts)
+            # Was this customer really a mule in this attack? (the hidden truth)
             mule = attack is not None and me in attack.mules
+            # One row of numbers, and one row of facts about it.
             X.append(tuple(f.values()))
             meta.append((p.id, me, p.ts, mule, attack.id if mule else -1, complaint if mule else float("inf")))
+    # zip(*meta) turns rows into columns.
     payment, account, ts, truth, attack_ids, reported = zip(*meta)
     return Table(list(f), np.array(X, dtype=np.float32), np.array(payment), np.array(account), np.array(ts),
                  np.array(truth, dtype=int), np.array(attack_ids), np.array(reported))

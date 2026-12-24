@@ -23,6 +23,7 @@ class MoneyTest {
     void rejectsZero() {
         assertThatThrownBy(() -> Money.ofPaise(0)) // A zero payment makes no sense in a ledger.
                 .isInstanceOf(IllegalArgumentException.class)
+                // And it must fail for the right reason.
                 .hasMessageContaining("H3");
     }
 
@@ -30,6 +31,7 @@ class MoneyTest {
     void rejectsNegative() {
         assertThatThrownBy(() -> Money.ofPaise(-1)) // Direction is shown by debit/credit, never by a minus sign.
                 .isInstanceOf(IllegalArgumentException.class)
+                // And it must fail for the right reason.
                 .hasMessageContaining("H3");
     }
 

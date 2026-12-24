@@ -9,6 +9,7 @@ import pytest
 
 from hawk.recon.classify import FileRec, LedgerRec, SwitchRec, classify
 
+# Short name, to keep the table below readable.
 OUT = "OUTWARD"
 
 
@@ -64,6 +65,7 @@ def F(amount=5000, cycle=1, direction=OUT):  # One settlement line.
     # REFUNDED outward payments really moved money first, so they match like POSTED.
     (L("REFUNDED"), S(), F(), 1, "MATCHED"),
 ])
+# One line of the table = one situation and the answer we expect.
 def test_decision_table(ledger, switch, files, latest, want):
     result, detail = classify(ledger, switch, files, latest)
     assert result == want, detail  # On failure, show the plain-words detail.

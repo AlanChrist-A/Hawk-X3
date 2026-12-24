@@ -58,7 +58,9 @@ class SettlementRecipeTest {
 
     @Test
     void matchedMoreThanTheFileIsRefused() {
+        // This must fail. If it works, the protection is broken.
         assertThatThrownBy(() -> JournalRecipe.settlementCycle(11_000, 0, 10_000, 0))
+                // It must be this kind of error.
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("exceed");
         assertThatThrownBy(() -> JournalRecipe.settlementCycle(-1, 0, 10_000, 0))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -66,10 +68,12 @@ class SettlementRecipeTest {
 
     @Test
     void adjustmentMustTouchSuspense() {
+        // Ask the recipe for its lines. No database needed.
         JournalRecipe ok = JournalRecipe.adjustment(SystemAccount.RECON_LOSS, SystemAccount.RECON_SUSPENSE, Money.ofPaise(500));
         assertThat(ok.kind()).isEqualTo("ADJUSTMENT");
         assertThat(signed(ok, SystemAccount.RECON_SUSPENSE)).isEqualTo(-500); // Suspense emptied by 500.
         assertThatThrownBy(() -> JournalRecipe.adjustment(SystemAccount.RECON_LOSS, SystemAccount.RBI_SETTLEMENT, Money.ofPaise(1)))
+                // It must be this kind of error.
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("1900");
         assertThat(SystemAccount.byCode("5100")).isEqualTo(SystemAccount.RECON_LOSS); // Code lookup.
         assertThat(SystemAccount.RECON_GAIN.id()).isEqualTo(UUID.fromString("00000000-0000-0000-0000-000000004100")); // Matches V6 seed.

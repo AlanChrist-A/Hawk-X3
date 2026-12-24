@@ -1,8 +1,11 @@
 # provision.yml - Grafana reads this at start: where Prometheus is. One file, no clicking.
 apiVersion: 1
+# Where Grafana gets its numbers.
 datasources:
   - name: Prometheus
+    # A fixed id, so that the dashboard file can point to it.
     uid: hawk
     type: prometheus
+    # Inside Docker the name of the container is its address.
     url: http://prometheus:9090
     isDefault: true

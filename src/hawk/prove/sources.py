@@ -41,20 +41,24 @@ from hawk.prove.snapshot import (Account, Adjustment, Break, Entry, FileLine, Jo
 # CAREFUL: 127.0.0.1, never "localhost". Windows tries localhost as ::1 (IPv6) first; Docker listens only on
 # 127.0.0.1, and the ::1 attempt hangs until its timeout instead of failing at once (met Dec 22, 2026).
 AUDIT_DSN = os.environ.get("AUDIT_DB_DSN", "postgresql://hawk_audit:audit_local_only@127.0.0.1:5442/ledger")
+# Addresses, changeable with environment variables.
 SWITCH_URL = os.environ.get("SWITCH_URL", "http://127.0.0.1:8090")
 KAFKA = os.environ.get("KAFKA_BOOTSTRAP", "127.0.0.1:29092")
 TOPICS = ["hawk.ledger.entries.v1", "hawk.ledger.payments.v1"]
 
 
+# Raised when a source does not answer. Then there is no verdict at all.
 class SourceUnavailable(RuntimeError):
     """A source could not be read. prove stops with exit code 2: an unread source is not a pass."""
 
 
+# Database ids become text, so they can be compared everywhere.
 def _s(v) -> str | None:
     """UUIDs from Postgres -> text, so they compare equal to the text ids inside JSON."""
     return None if v is None else str(v)
 
 
+# Reads all tables in ONE transaction, so they fit together.
 def load_postgres(snap: Snapshot, dsn: str = AUDIT_DSN) -> None:
     """Fills every Postgres part of the snapshot from one consistent, read-only transaction."""
     try:
@@ -65,8 +69,10 @@ def load_postgres(snap: Snapshot, dsn: str = AUDIT_DSN) -> None:
         # CAREFUL: REPEATABLE READ = every query below sees the same instant. READ ONLY = belt and braces.
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         q = conn.execute
+        # When exactly the picture was taken.
         snap.info["postgres_at"] = q("SELECT now() AS t").fetchone()["t"].isoformat()
         snap.info["postgres_snapshot"] = q("SELECT pg_current_snapshot()::text AS s").fetchone()["s"]
+        # Table by table into the objects of snapshot.py.
         for r in q("SELECT id, code, kind, normal_side FROM accounts"):
             snap.accounts[_s(r["id"])] = Account(_s(r["id"]), r["code"], r["kind"], r["normal_side"])
         for r in q("SELECT account_id, balance_paise, last_seq FROM account_balances"):
@@ -76,6 +82,7 @@ def load_postgres(snap: Snapshot, dsn: str = AUDIT_DSN) -> None:
         snap.entries = [Entry(_s(r["id"]), _s(r["journal_id"]), _s(r["account_id"]), r["side"], r["amount_paise"],
                               r["account_seq"], r["balance_after"], r["posted_at"])
                         for r in q("SELECT * FROM ledger_entries")]
+        # Payments and their history.
         for r in q("SELECT id, type, state, amount_paise, from_account, to_account, rrn, original_payment_id, "
                    "version, created_at FROM payments"):
             snap.payments[_s(r["id"])] = Payment(_s(r["id"]), r["type"], r["state"], r["amount_paise"],
@@ -92,6 +99,7 @@ def load_postgres(snap: Snapshot, dsn: str = AUDIT_DSN) -> None:
                                    r["payload"].get("account_seq"), r["payload"].get("to_state"),
                                    r["payload"].get("version"), r["payload"].get("currency"))
                        for r in q("SELECT id, aggregatetype, payload FROM outbox")]
+        # Settlement files, their lines, bookings, corrections and breaks.
         snap.files = [SettlementFile(r["sha256"], r["cycle"], r["cutoff"])
                       for r in q("SELECT sha256, cycle, cutoff FROM recon.settlement_files")]
         snap.lines = [FileLine(r["sha256"], r["cycle"], r["rrn"], r["direction"], r["amount_paise"])
@@ -109,6 +117,7 @@ def load_postgres(snap: Snapshot, dsn: str = AUDIT_DSN) -> None:
     # V5 is installed before the first entry exists.
 
 
+# What the network knows.
 def load_switch(snap: Snapshot, url: str = SWITCH_URL) -> None:
     """The network's own log. Read AFTER Postgres, so anything Hawk has, the switch had first."""
     try:
@@ -120,6 +129,7 @@ def load_switch(snap: Snapshot, url: str = SWITCH_URL) -> None:
     snap.info["switch_rows"] = len(rows)
 
 
+# Reads every message of both topics, from the first to the newest.
 def read_kafka_raw(bootstrap: str = KAFKA, timeout_s: float = 120,
                    marks: dict | None = None) -> list[tuple[str, int, int, bytes | None, bytes | None]]:
     """
@@ -136,6 +146,7 @@ def read_kafka_raw(bootstrap: str = KAFKA, timeout_s: float = 120,
                          "enable.auto.commit": False, "auto.offset.reset": "earliest"})
     try:
         meta = consumer.list_topics(timeout=10)  # Fails fast if Kafka is down.
+        # Note where each partition ends right now. We read exactly up to there.
         ends, parts = {}, []
         for topic in TOPICS:
             if topic not in meta.topics:
@@ -155,6 +166,7 @@ def read_kafka_raw(bootstrap: str = KAFKA, timeout_s: float = 120,
         consumer.assign(parts)  # Read exactly these partitions from their start, no group balancing.
         done: set = set()
         give_up = time.time() + timeout_s  # CAREFUL: never hang forever if Kafka stops answering mid-read.
+        # Go on until every partition is done, or the time is up.
         while len(done) < len(ends):
             if time.time() > give_up:
                 consumer.close()
@@ -171,6 +183,7 @@ def read_kafka_raw(bootstrap: str = KAFKA, timeout_s: float = 120,
     return out
 
 
+# Turns raw messages into events and checks each against the contract.
 def load_kafka(snap: Snapshot, dsn: str = AUDIT_DSN, bootstrap: str = KAFKA) -> None:
     """Every good event in Kafka, for P13 (compared with the outbox), and every raw message, for P19/P20."""
     events: list[KafkaEvent] = []
@@ -184,6 +197,7 @@ def load_kafka(snap: Snapshot, dsn: str = AUDIT_DSN, bootstrap: str = KAFKA) -> 
     # Kafka may already hold events NEWER than the Postgres picture. Ask the live outbox about every
     # event the picture does not know; the ones it has are simply newer, not invented.
     known = {o.id for o in snap.outbox}
+    # Events that are newer than our picture of Postgres are not "invented", only new. Leave them out.
     unknown = sorted({e.event_id for e in events if e.event_id not in known and e.event_type != "test.forged"})
     newer: set[str] = set()
     if unknown:
@@ -196,6 +210,7 @@ def load_kafka(snap: Snapshot, dsn: str = AUDIT_DSN, bootstrap: str = KAFKA) -> 
     snap.info["kafka_events_newer_than_picture"] = len(newer)
 
 
+# Reads the lake.
 def load_lake(snap: Snapshot) -> None:
     """Phases 7-8: every lake table, read from its files. A table that was never created reads as empty,
     so the checks then report everything as missing from it (which is the truth)."""
@@ -219,6 +234,7 @@ def load_lake(snap: Snapshot) -> None:
         snap.info["lake_note"] = "the lake has never run: uv run hawk lake run"
 
 
+# Takes the whole picture. Sources in "skip" are left out.
 def take(skip: set[str] = frozenset()) -> Snapshot:
     """The whole picture. skip may hold 'switch', 'kafka' and/or 'lake' ('bronze' is the Phase 7 name for
     'lake'); Postgres is never optional. Without Kafka, bronze cannot be judged (P19, P20 SKIP), but silver

@@ -13,6 +13,7 @@ package com.hawkx3.ledger.service;
 
 import java.util.UUID;
 
+// record = a small, unchangeable data holder. Spring fills it from the JSON.
 public record PaymentRequest(
         String type, // ON_US or OUTWARD.
         UUID fromAccount, // Sender account ID (at Hawk).
@@ -22,6 +23,7 @@ public record PaymentRequest(
 
     /** Short form for on-us payments (no outside payee). */
     public PaymentRequest(String type, UUID fromAccount, UUID toAccount, long amountPaise) {
+        // A shorter way to make an on-us request, without an outside receiver.
         this(type, fromAccount, toAccount, amountPaise, null);
     }
 }

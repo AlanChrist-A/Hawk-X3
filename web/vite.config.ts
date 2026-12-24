@@ -7,8 +7,10 @@ import { defineConfig } from "vite";
 
 export default defineConfig(({ mode }) => ({
   base: "./", // Relative paths, so the demo works from any folder of any host.
+  // The plugin that understands React.
   plugins: [react()],
   // The recording belongs only in the demo; the live page does not need it.
   publicDir: mode === "demo" ? "public" : false,
+  // During development, calls to /api go to the Python program.
   server: { proxy: { "/api": "http://127.0.0.1:8070" } },
 }));

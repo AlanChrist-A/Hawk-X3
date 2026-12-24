@@ -21,6 +21,7 @@ public record Money(long paise) {
     /** Compact constructor: runs every time a Money is created, so a bad value can never exist. */
     public Money {
         if (paise <= 0) { // CAREFUL: H3, zero and negative amounts are refused.
+            // Zero or negative "payments" are refused. A negative one would pull money instead of sending it.
             throw new IllegalArgumentException("H3 violated: money must be above zero paise, got " + paise);
         }
     }

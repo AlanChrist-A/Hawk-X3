@@ -20,6 +20,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// Start the whole ledger with a real Postgres in Docker (see LedgerSpringTest).
 @LedgerSpringTest
 class AuditLoginTest {
 
@@ -37,6 +38,7 @@ class AuditLoginTest {
         List<String> tables = allTables();
         assertThat(tables).contains("public.ledger_entries", "public.outbox", "recon.breaks"); // Sanity: the list is real.
         for (String t : tables) {
+            // Ask Postgres itself if this login has this right.
             assertThat(owner.sql().sql("SELECT has_table_privilege('hawk_audit', ?, 'SELECT')").param(t)
                     .query(Boolean.class).single()).as("SELECT on " + t).isTrue();
         }
@@ -47,6 +49,7 @@ class AuditLoginTest {
         for (String t : allTables()) {
             // CAREFUL: the heart of this phase's trust story. Not one write right, anywhere.
             for (String right : new String[]{"INSERT", "UPDATE", "DELETE", "TRUNCATE"}) {
+                // Ask Postgres itself if this login has this right.
                 assertThat(owner.sql().sql("SELECT has_table_privilege('hawk_audit', ?, ?)").param(t).param(right)
                         .query(Boolean.class).single()).as(right + " on " + t).isFalse();
             }
@@ -60,6 +63,7 @@ class AuditLoginTest {
             for (String right : new String[]{"INSERT", "UPDATE", "DELETE", "TRUNCATE"}) {
                 boolean allowed = (t.equals("risk.alerts") && (right.equals("INSERT") || right.equals("UPDATE")))
                         || (t.equals("risk.worker") && right.equals("UPDATE"));
+                // Ask Postgres itself if this login has this right.
                 assertThat(owner.sql().sql("SELECT has_table_privilege('hawk_risk', ?, ?)").param(t).param(right)
                         .query(Boolean.class).single()).as("hawk_risk " + right + " on " + t).isEqualTo(allowed);
             }

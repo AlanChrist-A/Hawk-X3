@@ -16,16 +16,19 @@ public enum Side { // enum = a fixed list of named values.
     private final char code; // The letter saved in the database.
 
     Side(char code) { // Each value above calls this with its letter.
+        // Remember the letter used in the database: D or C.
         this.code = code;
     }
 
     /** The one-letter database code. */
     public char code() {
+        // The letter for the database.
         return code;
     }
 
     /** The other side. Used to build reversals, which mirror the original journal. */
     public Side opposite() {
+        // Used to undo something: a reversal swaps debit and credit.
         return this == DEBIT ? CREDIT : DEBIT;
     }
 }

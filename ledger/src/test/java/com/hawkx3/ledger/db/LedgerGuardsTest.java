@@ -65,6 +65,7 @@ class LedgerGuardsTest {
 
     /** Inserts a journal header row and returns its ID (call inside a transaction). */
     private UUID journal(String kind) {
+        // A new random id.
         UUID id = UUID.randomUUID();
         sql.sql("INSERT INTO journals (id, kind) VALUES (?, ?)").param(id).param(kind).update();
         return id;
@@ -78,6 +79,7 @@ class LedgerGuardsTest {
 
     /** Gives a customer money: DR 1000 RBI Settlement, CR customer. */
     private void deposit(UUID customer, long paise) {
+        // Everything in here is one transaction: all of it or nothing.
         tx.executeWithoutResult(s -> {
             UUID j = journal("OPENING_DEPOSIT");
             entry(j, RBI, "D", paise);
@@ -118,6 +120,7 @@ class LedgerGuardsTest {
 
     @Test
     void balancedJournalCommitsAndUpdatesBalances() {
+        // A new customer for this test only.
         UUID a = newCustomer();
         UUID b = newCustomer();
         deposit(a, 50_000); // Rs 500 into A.
@@ -136,7 +139,9 @@ class LedgerGuardsTest {
 
     @Test
     void h1_unbalancedJournalCannotCommit() {
+        // A new customer for this test only.
         UUID a = newCustomer();
+        // The database must refuse this and name the broken rule.
         assertRefused(() -> tx.executeWithoutResult(s -> {
             UUID j = journal("OPENING_DEPOSIT");
             entry(j, RBI, "D", 10_000); // Debit Rs 100...
@@ -147,7 +152,9 @@ class LedgerGuardsTest {
 
     @Test
     void h1_oneSidedJournalCannotCommit() {
+        // A new customer for this test only.
         UUID a = newCustomer();
+        // The database must refuse this and name the broken rule.
         assertRefused(() -> tx.executeWithoutResult(s -> {
             UUID j = journal("OPENING_DEPOSIT");
             entry(j, a, "C", 10_000); // Money from nowhere: a credit with no matching debit.
@@ -163,8 +170,11 @@ class LedgerGuardsTest {
 
     @Test
     void h2_entriesCannotBeEditedDeletedOrTruncated() {
+        // A new customer for this test only.
         UUID a = newCustomer();
+        // Give them money to start with.
         deposit(a, 10_000);
+        // The database must refuse this and name the broken rule.
         assertRefused(() -> sql.sql("UPDATE ledger_entries SET amount_paise = 1 WHERE account_id = ?").param(a).update(), "H2");
         assertRefused(() -> sql.sql("DELETE FROM ledger_entries WHERE account_id = ?").param(a).update(), "H2");
         assertRefused(() -> sql.sql("TRUNCATE ledger_entries CASCADE").update(), "H2");
@@ -173,8 +183,11 @@ class LedgerGuardsTest {
 
     @Test
     void h2_journalsCannotBeEditedOrDeleted() {
+        // A new customer for this test only.
         UUID a = newCustomer();
+        // Give them money to start with.
         deposit(a, 10_000);
+        // The database must refuse this and name the broken rule.
         assertRefused(() -> sql.sql("UPDATE journals SET kind = 'FAKE'").update(), "H2");
         assertRefused(() -> sql.sql("DELETE FROM journals").update(), "H2");
         assertRefused(() -> sql.sql("TRUNCATE journals CASCADE").update(), "H2");
@@ -184,7 +197,9 @@ class LedgerGuardsTest {
 
     @Test
     void h3_zeroOrNegativeAmountsAreRefused() {
+        // A new customer for this test only.
         UUID a = newCustomer();
+        // Give them money to start with.
         deposit(a, 10_000);
         assertRefused(() -> transfer(a, newCustomer(), 0), "H3"); // Zero.
         assertRefused(() -> transfer(a, newCustomer(), -500), "H3"); // Negative.
@@ -195,11 +210,13 @@ class LedgerGuardsTest {
 
     @Test
     void h6_customerBalanceCannotGoNegative() {
+        // A new customer for this test only.
         UUID a = newCustomer();
         UUID b = newCustomer();
         deposit(a, 10_000); // A has Rs 100.
         assertRefused(() -> transfer(a, b, 10_001), "balance_never_negative"); // Tries to send Rs 100.01.
         assertThat(balance(a)).isEqualTo(10_000L);
+        // The balance must be exactly right.
         assertThat(balance(b)).isZero();
         transfer(a, b, 10_000); // Sending exactly everything is fine.
         assertThat(balance(a)).isZero();
@@ -209,16 +226,21 @@ class LedgerGuardsTest {
 
     @Test
     void h7_balanceCannotBeChangedDirectly() {
+        // A new customer for this test only.
         UUID a = newCustomer();
+        // The database must refuse this and name the broken rule.
         assertRefused(() -> sql.sql("UPDATE account_balances SET balance_paise = 1000000 WHERE account_id = ?").param(a).update(), "H7");
         assertRefused(() -> sql.sql("DELETE FROM account_balances WHERE account_id = ?").param(a).update(), "H7");
         assertRefused(() -> sql.sql("TRUNCATE account_balances").update(), "H2");
+        // The balance must be exactly right.
         assertThat(balance(a)).isZero();
     }
 
     @Test
     void h7_newBalanceRowsMustStartAtZero() {
+        // A new random id.
         UUID id = UUID.randomUUID();
+        // The database must refuse this and name the broken rule.
         assertRefused(() -> tx.executeWithoutResult(s -> {
             sql.sql("INSERT INTO accounts (id, name, kind, normal_side) VALUES (?, 'rich', 'CUSTOMER', 'C')").param(id).update();
             sql.sql("INSERT INTO account_balances (account_id, balance_paise) VALUES (?, 1000000)").param(id).update(); // Money from nowhere.
@@ -227,6 +249,7 @@ class LedgerGuardsTest {
 
     @Test
     void h7_customerWithoutBalanceRowCannotReceiveEntries() {
+        // A new random id.
         UUID id = UUID.randomUUID();
         sql.sql("INSERT INTO accounts (id, name, kind, normal_side) VALUES (?, 'no balance row', 'CUSTOMER', 'C')").param(id).update();
         // Without this guard, the account would be treated like a system account and skip the overdraft check.
@@ -241,7 +264,9 @@ class LedgerGuardsTest {
 
     @Test
     void h7_forgedSequenceAndBalanceAreOverwritten() {
+        // A new customer for this test only.
         UUID a = newCustomer();
+        // Everything in here is one transaction: all of it or nothing.
         tx.executeWithoutResult(s -> {
             UUID j = journal("OPENING_DEPOSIT");
             entry(j, RBI, "D", 5_000);

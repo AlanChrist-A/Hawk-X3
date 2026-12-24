@@ -36,6 +36,7 @@ import static com.hawkx3.ledger.support.TruthCheck.expectedBalance;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// Start the whole ledger with a real Postgres in Docker (see LedgerSpringTest).
 @LedgerSpringTest
 class InwardAndRefundTest extends NetworkTestBase {
 
@@ -45,26 +46,33 @@ class InwardAndRefundTest extends NetworkTestBase {
 
     @Test
     void inwardPaymentCreditsTheReceiverOnce() throws Exception {
+        // A new customer for this test only.
         UUID b = customer(0);
         String rrn = sw.inward(b, 25_000);
         assertThat(sw.awaitDelivered(rrn, LIMIT)).isEqualTo("SUCCESS");
         PaymentView p = payments.find(owner.sql().sql("SELECT id FROM payments WHERE rrn = ?").param(rrn).query(UUID.class).single()).orElseThrow();
         assertThat(p.type()).isEqualTo("INWARD");
+        // Finished: the money has moved.
         assertThat(p.state()).isEqualTo(PaymentState.POSTED);
         assertThat(p.counterparty()).isEqualTo("someone@otherbank");
+        // These journals were written, in this order, and no others.
         assertThat(p.journals()).extracting(JournalRef::kind).containsExactly("INWARD_CREDIT");
+        // The balance must be exactly right.
         assertThat(balance(b)).isEqualTo(25_000L);
+        // Our books and the network must tell the same story.
         assertMatchesTruth(owner.sql(), sw, List.of(rrn));
     }
 
     @Test
     void closedAccountRejectsAndUnknownAccountIsNotSaved() throws Exception {
+        // A new customer for this test only.
         UUID closed = customer(0);
         owner.sql().sql("UPDATE accounts SET status = 'CLOSED' WHERE id = ?").param(closed).update();
         String rrn1 = sw.inward(closed, 1_000);
         assertThat(sw.awaitDelivered(rrn1, LIMIT)).isEqualTo("FAILED"); // Hawk said REJECTED.
         String state = owner.sql().sql("SELECT state || ':' || failure_reason FROM payments WHERE rrn = ?").param(rrn1).query(String.class).single();
         assertThat(state).isEqualTo("FAILED:RECEIVER_CLOSED");
+        // The balance must be exactly right.
         assertThat(balance(closed)).isZero();
 
         String rrn2 = sw.inward(UUID.randomUUID(), 1_000); // No such account at Hawk.
@@ -76,20 +84,24 @@ class InwardAndRefundTest extends NetworkTestBase {
 
     @Test
     void theSameRrnDeliveredManyTimesAtOnceCreditsOnce() throws Exception {
+        // A new customer for this test only.
         UUID b = customer(0);
         String rrn = "TESTDUP" + UUID.randomUUID().toString().substring(0, 8).toUpperCase(); // Not from the switch: direct calls.
         InwardRequest req = new InwardRequest(rrn, b, 3_000, "dup@otherbank", null);
+        // Several threads, so that things really happen at the same time.
         ExecutorService pool = Executors.newFixedThreadPool(8);
         Set<UUID> ids = new HashSet<>();
         try {
             List<Future<InwardResult>> futures = new ArrayList<>();
             for (int i = 0; i < 20; i++) futures.add(pool.submit(() -> inward.receive(req)));
             for (Future<InwardResult> f : futures) {
+                // Wait for each one. An error inside a thread would show up here.
                 InwardResult r = f.get();
                 assertThat(r.result()).isEqualTo("ACCEPTED");
                 ids.add(r.paymentId());
             }
         } finally {
+            // Always stop the threads, also after a failure.
             pool.shutdownNow();
         }
         assertThat(ids).hasSize(1); // Every repeat got the SAME payment back.
@@ -98,9 +110,13 @@ class InwardAndRefundTest extends NetworkTestBase {
 
     @Test
     void outwardRefundArrivesAsANewLinkedInwardPaymentOnlyOnce() throws Exception {
+        // A new customer for this test only.
         UUID a = customer(50_000);
+        // Send money to another bank.
         PaymentView original = payOut(key(), a, 12_000).payment();
+        // Finished: the money has moved.
         assertThat(original.state()).isEqualTo(PaymentState.POSTED);
+        // The balance must be exactly right.
         assertThat(balance(a)).isEqualTo(38_000L);
 
         String refundRrn = sw.refund(original.rrn()); // The other bank sends the money back.
@@ -120,30 +136,38 @@ class InwardAndRefundTest extends NetworkTestBase {
 
     @Test
     void onUsRefundWritesOneNewJournalEvenInParallel() throws Exception {
+        // A new customer for this test only.
         UUID customer = customer(50_000);
         UUID merchant = accounts.open("phase3 test merchant", "MERCHANT", 0).id();
         PaymentView paid = payments.payOnUs(key(), new PaymentRequest("ON_US", customer, merchant, 20_000)).payment();
 
+        // Several threads, so that things really happen at the same time.
         ExecutorService pool = Executors.newFixedThreadPool(8);
         try {
             List<Future<PaymentView>> futures = new ArrayList<>();
             for (int i = 0; i < 10; i++) futures.add(pool.submit(() -> payments.refund(paid.id())));
+            // Wait for each one. An error inside a thread would show up here.
             for (Future<PaymentView> f : futures) assertThat(f.get().state()).isEqualTo(PaymentState.REFUNDED);
         } finally {
+            // Always stop the threads, also after a failure.
             pool.shutdownNow();
         }
+        // These journals were written, in this order, and no others.
         assertThat(payment(paid.id()).journals()).extracting(JournalRef::kind).containsExactly("ON_US", "ON_US_REFUND");
+        // The balance must be exactly right.
         assertThat(balance(customer)).isEqualTo(50_000L);
         assertThat(balance(merchant)).isZero();
     }
 
     @Test
     void refundsThatCannotBeHonouredAreRefused() {
+        // A new customer for this test only.
         UUID a = customer(50_000);
         UUID merchant = accounts.open("phase3 test merchant", "MERCHANT", 0).id();
         UUID other = customer(0);
         // Outward payments are refunded by the OTHER bank, never through our refund endpoint.
         PaymentView out = payOut(key(), a, 1_000).payment();
+        // This must fail. If it works, the protection is broken.
         assertThatThrownBy(() -> payments.refund(out.id())).isInstanceOf(LedgerErrors.RefundNotAllowed.class);
         // The merchant already spent the money, so it cannot pay the refund (H6: no overdraft).
         PaymentView paid = payments.payOnUs(key(), new PaymentRequest("ON_US", a, merchant, 5_000)).payment();

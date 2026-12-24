@@ -20,11 +20,13 @@ def system_id(code: str) -> str:
     return f"00000000-0000-0000-0000-00000000{code}"
 
 
+# The ids of the bank's own accounts.
 RBI, RECEIVABLE, SUSPENSE, CLEARING = (system_id(c) for c in ("1000", "1200", "1900", "2200"))
 GAIN, LOSS = system_id("4100"), system_id("5100")
 
 
 @dataclass(frozen=True)
+# From here on: one small class for each kind of row. They only hold data.
 class Account:
     id: str
     code: str | None  # '2200' for system accounts, None for customers and merchants.
@@ -33,6 +35,7 @@ class Account:
 
 
 @dataclass(frozen=True)
+# One booking with two or more lines.
 class Journal:
     id: str
     payment_id: str | None  # None for deposits, settlement and adjustments.
@@ -40,6 +43,7 @@ class Journal:
 
 
 @dataclass(frozen=True)
+# One line in the books.
 class Entry:
     id: str
     journal_id: str
@@ -52,6 +56,7 @@ class Entry:
 
 
 @dataclass(frozen=True)
+# One payment.
 class Payment:
     id: str
     type: str  # ON_US, OUTWARD or INWARD.
@@ -66,6 +71,7 @@ class Payment:
 
 
 @dataclass(frozen=True)
+# One change of state.
 class Transition:
     payment_id: str
     from_state: str | None  # None = the payment was created.
@@ -75,6 +81,7 @@ class Transition:
 
 
 @dataclass(frozen=True)
+# One event waiting in the outbox.
 class OutboxEvent:
     id: str  # The event_id.
     topic: str  # 'entries' or 'payments'.
@@ -88,6 +95,7 @@ class OutboxEvent:
 
 
 @dataclass(frozen=True)
+# One event as Kafka has it.
 class KafkaEvent:
     event_id: str
     topic: str  # Full Kafka topic name, e.g. hawk.ledger.entries.v1.
@@ -95,6 +103,7 @@ class KafkaEvent:
 
 
 @dataclass(frozen=True)
+# One raw message with the fingerprints of its bytes.
 class KafkaMessage:
     """One raw Kafka message, good or bad, for the bronze checks (P19, P20). Phase 7."""
     topic: str
@@ -106,6 +115,7 @@ class KafkaMessage:
 
 
 @dataclass(frozen=True)
+# One row of bronze.
 class BronzeRow:
     """One row of hawk.bronze.events, as the judge read it from the Parquet files."""
     topic: str
@@ -118,6 +128,7 @@ class BronzeRow:
 
 
 @dataclass(frozen=True)
+# One row of the quarantine.
 class DlqRow:
     """One row of hawk.bronze.dlq (a quarantined poison message)."""
     topic: str
@@ -129,6 +140,7 @@ class DlqRow:
 
 # ---- Phase 8: silver and gold, as the judge read them from the Iceberg files (lakeread.read_silver_gold).
 @dataclass(frozen=True)
+# One row of silver.entries. The names are the column names.
 class SilverEntry:
     event_id: str
     entry_id: str
@@ -146,6 +158,7 @@ class SilverEntry:
 
 
 @dataclass(frozen=True)
+# One row of silver.payment_events.
 class SilverPaymentEvent:
     event_id: str
     payment_id: str
@@ -155,6 +168,7 @@ class SilverPaymentEvent:
 
 
 @dataclass(frozen=True)
+# One row of silver.payments.
 class SilverPayment:
     payment_id: str
     payment_type: str
@@ -169,6 +183,7 @@ class SilverPayment:
 
 
 @dataclass(frozen=True)
+# Gold: what one account moved on one day.
 class GoldMovement:
     business_date: date
     account_id: str
@@ -178,6 +193,7 @@ class GoldMovement:
 
 
 @dataclass(frozen=True)
+# Gold: money by kind of booking and day.
 class GoldFlow:
     business_date: date
     journal_kind: str | None
@@ -188,6 +204,7 @@ class GoldFlow:
 
 
 @dataclass(frozen=True)
+# Gold: payments by day, type and state.
 class GoldPayments:
     business_date: date
     payment_type: str
@@ -197,6 +214,7 @@ class GoldPayments:
 
 
 @dataclass(frozen=True)
+# One payment as the network knows it.
 class SwitchTxn:
     """One row of the network's log (the switch's GET /sim/admin/truth)."""
     rrn: str
@@ -207,6 +225,7 @@ class SwitchTxn:
 
 
 @dataclass(frozen=True)
+# One settlement file.
 class SettlementFile:
     sha256: str
     cycle: int
@@ -214,6 +233,7 @@ class SettlementFile:
 
 
 @dataclass(frozen=True)
+# One line of it.
 class FileLine:
     sha256: str
     cycle: int
@@ -223,6 +243,7 @@ class FileLine:
 
 
 @dataclass(frozen=True)
+# One settlement as it was booked.
 class Posting:
     """settlement_postings: the ledger's record that one cycle was settled."""
     cycle: int
@@ -235,6 +256,7 @@ class Posting:
 
 
 @dataclass(frozen=True)
+# One correction by a person.
 class Adjustment:
     reference: str
     journal_id: str
@@ -244,6 +266,7 @@ class Adjustment:
 
 
 @dataclass(frozen=True)
+# One open question of the reconciliation.
 class Break:
     rrn: str
     break_type: str
@@ -251,6 +274,7 @@ class Break:
 
 
 @dataclass
+# The whole picture. None = this source was not read, which is different from "empty".
 class Snapshot:
     """Everything prove looks at. Postgres parts come from ONE read-only, repeatable-read transaction."""
     accounts: dict[str, Account] = field(default_factory=dict)

@@ -20,6 +20,7 @@ package com.hawkx3.ledger.core;
 
 import java.util.Set; // An unordered group with no duplicates.
 
+// enum = a fixed list of allowed values. A payment can be in one of these states and nothing else.
 public enum PaymentState {
     PENDING, // Sender debited, network result not known yet.
     POSTED, // Payment succeeded.
@@ -43,11 +44,13 @@ public enum PaymentState {
 
     /** True if moving from this state to {@code target} is allowed. */
     public boolean canMoveTo(PaymentState target) {
+        // Is the wanted state in the list of allowed next states?
         return next().contains(target);
     }
 
     /** True if nothing can ever happen to this payment again. */
     public boolean isFinal() {
+        // No next state means the payment is finished for good.
         return next().isEmpty();
     }
 }

@@ -13,6 +13,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
+// What the outside world sees of a payment. Separate from the database row, so the table can change without breaking callers.
 public record PaymentView(
         UUID id, // Payment ID.
         String type, // ON_US, OUTWARD or INWARD.

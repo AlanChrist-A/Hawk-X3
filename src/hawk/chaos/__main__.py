@@ -42,11 +42,13 @@ OUT = ROOT / "data" / "chaos"  # CHANGE ME: where run folders and reports go.
 
 
 def main(argv: list[str] | None = None) -> int:
+    # The options of the command.
     ap = argparse.ArgumentParser(prog="hawk chaos", description="Break the Bank (Phases 6-8)")
     ap.add_argument("--only", nargs="+", metavar="NAME", help="run only these scenarios (see --list)")
     ap.add_argument("--keep-data", action="store_true", help="CAREFUL: skip the wipe; results are not comparable")
     ap.add_argument("--list", action="store_true", help="print the scenario names and stop")
     args = ap.parse_args(argv)
+    # The name of a scenario is the name of its function.
     names = [s.__name__ for s in scenarios.SCENARIOS]
     if args.list:
         print("\n".join(names))
@@ -55,11 +57,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"unknown scenario(s): {sorted(set(args.only) - set(names))}. Known: {names}")
         return 2
     os.chdir(ROOT)  # The recon CLI keeps its files under ./.local/settlement.
+    # Each run gets its own folder.
     run_dir = OUT / time.strftime("run-%Y%m%d-%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # ---- 1-2. A clean stage.
     started = time.time()
+    # Prepare everything. If this fails, nothing was tested, and we say so.
     try:
         if stack.ledger_already_running():
             print("something already answers on http://127.0.0.1:8080; stop that ledger first")
@@ -77,20 +81,24 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---- 3-4. Baseline, then every scenario, each followed by prove.
     rows = []
+    # First judge the empty bank. If that fails already, the test environment is broken.
     code, report = prove(quiet_seconds=60, label="baseline (empty bank)", before_picture=lake_runner.run_lake)
     rows.append({"scenario": "baseline", "passed": True, "facts": {}, "problems": [], "seconds": 0,
                  "prove": summarize(code, report)})
+    # Run one scenario after the other.
     for scenario in scenarios.SCENARIOS:
         name = scenario.__name__
         if args.only and name not in args.only:
             continue
         print(f"\n=== {name}: {(scenario.__doc__ or '').strip().splitlines()[0]}")
         t0 = time.time()
+        # A crash in one scenario counts as a failure, but the others still run.
         try:
             result = scenario(ctx)
         except Exception:  # noqa: BLE001 - a crashed scenario is a FAILED scenario, never a skipped one.
             result = {"passed": False, "facts": {}, "problems": ["the scenario crashed:\n" + traceback.format_exc()[-3000:]]}
         result["seconds"] = round(time.time() - t0, 1)
+        # After EVERY scenario the independent judge looks at the whole bank.
         code, report = prove(quiet_seconds=scenarios.QUIET_TIMEOUT, label=f"after {name}",
                              before_picture=lake_runner.run_lake)
         (run_dir / f"prove-after-{name}.json").write_text(json.dumps(report, indent=2, default=str))
@@ -105,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---- 5. The verdict.
     passed = all(r["passed"] and r["prove"]["verdict"] == "PROVED" for r in rows)
+    # The final report. "passed" is true only when everything passed.
     final = {
         "passed": passed,
         "wiped_first": not args.keep_data,
@@ -120,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if passed else 1
 
 
+# Makes the judge's long report short.
 def summarize(code: int, report: dict) -> dict:
     """The few things the table needs from one prove report."""
     if "error" in report:
@@ -133,6 +143,7 @@ def summarize(code: int, report: dict) -> dict:
             "lake_catch_up": report.get("before_picture")}
 
 
+# The table at the end.
 def print_table(final: dict) -> None:
     print("\nBREAK THE BANK" + ("" if final["wiped_first"] else "   (CAREFUL: --keep-data, not wiped first)"))
     print(f"  {'scenario':<30} {'own checks':<11} {'hawk prove':<16} {'seconds':>8}")

@@ -49,11 +49,14 @@ OPENING_PAISE = 2_000_000  # CHANGE ME: Rs 20,000 each.
 OUTWARD_PER_ROUND = 60  # CHANGE ME: outward payments per round...
 DECLINED_PER_ROUND = 8  # ...of which this many are declined by the other bank.
 INWARD_PER_ROUND = 15  # CHANGE ME: inward payments per round.
+# How many of each mistake we plant.
 FAULTS = {"drop": 2, "delay": 2, "amount": 2, "duplicate": 2, "unknown": 2,
           "flip_to_failed": 2, "flip_to_success": 2, "phantom": 2}  # CHANGE ME: faults per faulty cycle.
+# The fixed ids of the bank's own accounts.
 SUSPENSE, CLEARING, RECEIVABLE = (f"00000000-0000-0000-0000-00000000{c}" for c in (1900, 2200, 1200))
 
 
+# Makes payments in both directions and waits until all are finished.
 def traffic(accounts: list[str], rng: random.Random) -> None:
     """One round of real payments, then wait until everything is final."""
     httpx.post(f"{SWITCH}/sim/admin/faults", json={"mode": "DECLINE", "count": DECLINED_PER_ROUND}).raise_for_status()
@@ -76,6 +79,7 @@ def traffic(accounts: list[str], rng: random.Random) -> None:
     raise RuntimeError("traffic did not settle down")
 
 
+# Close the day, fetch the file, import it, compare.
 def close_and_reconcile(faults: dict, seed: int) -> dict:
     """Close a cycle on the switch, then fetch -> import -> run, like an operator would."""
     closed = httpx.post(f"{SWITCH}/sim/settlement/close", json={**faults, "seed": seed}, timeout=60).raise_for_status().json()
@@ -87,6 +91,7 @@ def close_and_reconcile(faults: dict, seed: int) -> dict:
     return {"closed": closed, "fetched": fetched, "imported": imported, "run": result}
 
 
+# Attacks with bad files: twice, changed, renamed.
 def file_safety() -> dict:
     """Step 3: the import must refuse every bad file and ignore a repeated one."""
     first = sorted(cli.ARCHIVE.glob("HAWK_SETTLE_*.csv"))[0]  # Cycle 1's accepted file.
@@ -98,6 +103,7 @@ def file_safety() -> dict:
     # b) One changed byte (in an amount), under a new cycle's name.
     bad = bytearray(raw)
     i = raw.index(b",OUTWARD,") + 9  # First digit of the first outward amount.
+    # Change one single digit.
     bad[i] = ord("9") if bad[i] != ord("9") else ord("8")
     (cli.INBOX / "HAWK_SETTLE_9001.csv").write_bytes(bytes(bad))
     # c) Cut short: the last 100 bytes are missing.
@@ -110,6 +116,7 @@ def file_safety() -> dict:
     return checks
 
 
+# A person writes off one break. Doing it twice must not book it twice.
 def adjustment_demo() -> dict:
     """Step 4: write off one unknown OUTWARD line, then show a retry posts nothing new."""
     with engine.connect() as db:
@@ -128,6 +135,7 @@ def adjustment_demo() -> dict:
             "break_state": state}
 
 
+# Compares what we FOUND with what was PLANTED.
 def measure(manifest: list[dict]) -> dict:
     """Step 5: precision and recall per break type. truth = manifest, predicted = recon.breaks."""
     truth = {m["rrn"]: m["expected_break"] for m in manifest}
@@ -135,6 +143,7 @@ def measure(manifest: list[dict]) -> dict:
         rows = db.execute("SELECT rrn, break_type, state FROM recon.breaks").fetchall()
     predicted = {r["rrn"]: r["break_type"] for r in rows}  # Any state: a delayed line ends as TIMING + AUTO_CLEARED.
     per_type = {}
+    # For each type: tp = found correctly, fp = false alarm, fn = missed.
     for t in sorted(set(truth.values()) | set(predicted.values())):
         tp = sum(1 for rrn, p in predicted.items() if p == t and truth.get(rrn) == t)  # Found, right type.
         fp = sum(1 for rrn, p in predicted.items() if p == t and truth.get(rrn) != t)  # Reported, but not injected as this type.
@@ -143,12 +152,14 @@ def measure(manifest: list[dict]) -> dict:
                        "precision": round(tp / (tp + fp), 3) if tp + fp else None,
                        "recall": round(tp / (tp + fn), 3) if tp + fn else None}
     delayed_cleared = sum(1 for r in rows if truth.get(r["rrn"]) == "TIMING" and r["state"] == "AUTO_CLEARED")
+    # Breaks that nobody planted. There must be none.
     false_positives = [{"rrn": r["rrn"], "type": r["break_type"]} for r in rows if r["rrn"] not in truth]
     return {"per_type": per_type, "delayed_lines_auto_cleared": delayed_cleared,
             "delayed_lines_injected": sum(1 for v in truth.values() if v == "TIMING"),
             "breaks_not_in_manifest": false_positives}
 
 
+# Can we explain the balances of the bank's own accounts, to the paisa?
 def h11() -> dict:
     """
     Step 6: every paisa in the clearing accounts must be explained.
@@ -164,6 +175,7 @@ def h11() -> dict:
         # Items settled by a posted cycle and matched = cleared. Matched means: an RRN with no open break...
         # ...is not enough (TIMING lines are open too), so recompute from the classification of the last run.
         files, cutoffs = engine.load_files(db)
+        # Compare everything once more, without using the stored results.
         latest = cutoffs[-1][0]
         ledger = engine.load_ledger(db)
         switch = engine.load_switch(cutoffs)
@@ -171,21 +183,26 @@ def h11() -> dict:
                   for rrn in set(ledger) | set(switch) | set(files)}
         posted_cycles = {r["cycle"] for r in db.execute("SELECT cycle FROM settlement_postings")}
         cleared = set()  # RRNs whose ledger money was cleared by a settlement journal.
+        # Lines that matched and were settled are finished.
         for r in db.execute("SELECT rrn, cycle FROM recon.settlement_items"):
             if r["cycle"] in posted_cycles and result.get(r["rrn"]) == "MATCHED":
                 cleared.add(r["rrn"])
         moved = {"POSTED", "REFUNDED"}
+        # What should still be on the holding account: money that moved but is not settled.
         want_clearing = sum(recs[0].amount_paise for rrn, recs in ledger.items()
                             if recs[0].type == "OUTWARD" and recs[0].state in moved and rrn not in cleared)
         want_receivable = sum(recs[0].amount_paise for rrn, recs in ledger.items()
                               if recs[0].type == "INWARD" and recs[0].state in moved and rrn not in cleared)
         unmatched_file = 0  # Signed: outward +, inward -.
+        # Lines in a file that do not match go to the suspense account 1900.
         for r in db.execute("SELECT rrn, direction, amount_paise, cycle FROM recon.settlement_items"):
             if r["cycle"] in posted_cycles and result.get(r["rrn"]) != "MATCHED":
                 unmatched_file += r["amount_paise"] if r["direction"] == "OUTWARD" else -r["amount_paise"]
         adjusted = 0  # Signed effect of adjustments on suspense (debit +, credit -).
+        # Corrections by a person move money out of it again.
         for a in db.execute("SELECT debit_code, credit_code, amount_paise FROM adjustments"):
             adjusted += a["amount_paise"] if a["debit_code"] == "1900" else -a["amount_paise"]
+        # got = what the ledger says, want = what we can explain.
         got = {"clearing_2200": balance(CLEARING, "C"), "receivable_1200": balance(RECEIVABLE, "D"),
                "suspense_1900": balance(SUSPENSE, "D")}
         want = {"clearing_2200": want_clearing, "receivable_1200": want_receivable,
@@ -194,6 +211,7 @@ def h11() -> dict:
             "difference": {k: got[k] - want[k] for k in got}}
 
 
+# The whole test.
 def main() -> int:
     if not JAR.exists():
         print(f"missing {JAR}; build it first (see this file's header)")
@@ -202,6 +220,7 @@ def main() -> int:
     phase3.OUT = OUT  # Ledger logs go to data/phase5.
     shutil.rmtree(cli.ROOT, ignore_errors=True)  # Fresh inbox/archive/rejected folders for this run.
     httpx.get(f"{SWITCH}/healthz", timeout=3).raise_for_status()
+    # The test needs an empty switch, otherwise the numbers would mix.
     already = httpx.get(f"{SWITCH}/sim/settlement/files").json()
     if already:  # Re-running needs a fresh switch database (cycles and the manifest keep counting).
         print("the switch already has settlement cycles; reset the stack first (see docs/PHASE5_RESULTS.md)")
@@ -216,6 +235,7 @@ def main() -> int:
                                                       "openingDepositPaise": OPENING_PAISE})
         accounts.append(r.raise_for_status().json()["id"])
 
+    # Three days: two with mistakes, one clean. The clean day brings the late lines.
     cycles = []
     for seed, faults in ((11, FAULTS), (12, FAULTS), (13, {})):  # Cycle 3 is clean.
         traffic(accounts, rng)
@@ -223,12 +243,14 @@ def main() -> int:
     safety = file_safety()
     adjustment = adjustment_demo()
     manifest = httpx.get(f"{SWITCH}/sim/admin/fault-manifest").json()  # Read ONLY now, after reconciliation.
+    # Score it.
     scores = measure(manifest)
     balances = h11()
     with engine.connect() as db:
         open_by_type = dict(Counter(r["break_type"] for r in engine.ageing(db)))
         ageing = dict(Counter(f"{r['age_cycles']} cycles" for r in engine.ageing(db)))
 
+    # Everything found, bad files refused, balances explained, correction booked once.
     all_found = all(s["recall"] == 1.0 for s in scores["per_type"].values() if s["recall"] is not None)
     safety_ok = (safety["same_file_twice"] == "ALREADY_IMPORTED"
                  and "signature" in safety["HAWK_SETTLE_9001.csv"]
@@ -236,6 +258,7 @@ def main() -> int:
                  and "different file" in safety["HAWK_SETTLE_9003.csv"])
     h11_ok = all(v == 0 for v in balances["difference"].values())
     adjust_ok = adjustment.get("break_state") == "WRITTEN_OFF" and adjustment.get("retry_already_posted") is True
+    # The report.
     report = {
         "passed": all_found and safety_ok and h11_ok and adjust_ok and scores["delayed_lines_auto_cleared"] == scores["delayed_lines_injected"],
         "cycles": [{"cycle": c["closed"]["cycle"], "file_lines": c["closed"]["lines"], "summary": c["run"]["summary"],

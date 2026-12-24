@@ -32,10 +32,12 @@ from hawk.recon.fileformat import SettlementFile, parse_file
 
 # CHANGE ME: where things are. Defaults match compose.yaml on this laptop.
 DSN = os.environ.get("RECON_DB_DSN", "postgresql://hawk_recon:recon_local_only@127.0.0.1:5442/ledger")
+# Where the switch and the ledger are.
 SWITCH_URL = os.environ.get("SWITCH_URL", "http://127.0.0.1:8090")
 LEDGER_URL = os.environ.get("LEDGER_URL", "http://127.0.0.1:8080")
 
 
+# Opens a database connection as the reconciliation user.
 def connect(dsn: str = DSN) -> psycopg.Connection:
     """
     A connection as hawk_recon. autocommit=True means plain reads commit on their own, and every
@@ -56,12 +58,14 @@ def import_file(db: psycopg.Connection, name: str, raw: bytes) -> str:
     """
     f: SettlementFile = parse_file(name, raw)  # Every check happens before any write.
     with db.transaction():  # All lines or none.
+        # Did we import this file (same hash) or this day (same cycle) before?
         seen = db.execute("SELECT sha256, cycle FROM recon.settlement_files WHERE sha256 = %s OR cycle = %s",
                           (f.sha256, f.cycle)).fetchone()
         if seen and seen["sha256"] == f.sha256:
             return "ALREADY_IMPORTED"  # Rule 9.2.2: the same file twice changes nothing.
         if seen:  # Same cycle, different bytes: someone resent a changed file. A person must decide.
             raise ValueError(f"cycle {f.cycle} was already imported from a different file")
+        # The file and its lines are saved in one transaction: all or nothing.
         db.execute("""INSERT INTO recon.settlement_files (sha256, cycle, file_name, cutoff, row_count, sum_paise)
                       VALUES (%s, %s, %s, %s, %s, %s)""",
                    (f.sha256, f.cycle, f.name, f.cutoff, len(f.lines), f.total_paise))
@@ -78,11 +82,13 @@ def import_file(db: psycopg.Connection, name: str, raw: bytes) -> str:
 def load_ledger(db: psycopg.Connection) -> dict[str, list[LedgerRec]]:
     """Every network payment Hawk has, by RRN. (On-us payments have no RRN.)"""
     out: dict[str, list[LedgerRec]] = defaultdict(list)
+    # Group our payments by RRN.
     for r in db.execute("SELECT rrn, type, state, amount_paise FROM payments WHERE rrn IS NOT NULL"):
         out[r["rrn"]].append(LedgerRec(r["type"], r["state"], r["amount_paise"]))
     return out
 
 
+# The same for the network's log.
 def load_switch(cutoffs: list[tuple[int, datetime]], switch_url: str = SWITCH_URL) -> dict[str, list[SwitchRec]]:
     """The network's log, by RRN. expected_cycle = first cycle whose cutoff is at or after the payment."""
     rows = httpx.get(f"{switch_url}/sim/admin/truth", timeout=30).raise_for_status().json()
@@ -90,15 +96,18 @@ def load_switch(cutoffs: list[tuple[int, datetime]], switch_url: str = SWITCH_UR
     for t in rows:
         created = datetime.fromisoformat(t["created_at"])  # When the network first saw it.
         expected = next((c for c, cut in cutoffs if created <= cut), None)  # cutoffs are sorted by cycle.
+        # In which cycle should this payment appear? The first one that closed after it.
         out[t["rrn"]].append(SwitchRec(t["direction"], t["status"], t["amount_paise"], expected))
     return out
 
 
+# The same for the lines of all files.
 def load_files(db: psycopg.Connection) -> tuple[dict[str, list[FileRec]], list[tuple[int, datetime]]]:
     """Every imported settlement line by RRN, plus (cycle, cutoff) for every imported file."""
     out: dict[str, list[FileRec]] = defaultdict(list)
     for r in db.execute("SELECT rrn, direction, amount_paise, cycle FROM recon.settlement_items ORDER BY cycle, line_no"):
         out[r["rrn"]].append(FileRec(r["direction"], r["amount_paise"], r["cycle"]))
+    # When each day was closed.
     cutoffs = [(r["cycle"], r["cutoff"]) for r in db.execute("SELECT cycle, cutoff FROM recon.settlement_files ORDER BY cycle")]
     return out, cutoffs
 
@@ -111,25 +120,33 @@ def run(db: psycopg.Connection, switch_url: str = SWITCH_URL, ledger_url: str = 
     """One full reconciliation. Safe to repeat: a new run recomputes everything from the sources."""
     files, cutoffs = load_files(db)
     latest = cutoffs[-1][0] if cutoffs else 0  # Newest imported cycle (0 = none yet).
+    # Load all three opinions...
     ledger = load_ledger(db)
     switch = load_switch(cutoffs, switch_url)
     results: dict[str, tuple[str, str]] = {}  # RRN -> (result, detail).
     for rrn in set(ledger) | set(switch) | set(files):  # Every RRN any source mentions.
+        # ...and compare them for every RRN that any of them knows.
         results[rrn] = classify(ledger.get(rrn, []), switch.get(rrn, []), files.get(rrn, []), latest)
 
     with db.transaction():  # CAREFUL: the run log and every break change commit together.
+        # Each run gets a number, so we can see later what was found when.
         run_id = db.execute("INSERT INTO recon.runs (up_to_cycle) VALUES (%s) RETURNING id", (latest,)).fetchone()["id"]
+        # The breaks we already know.
         existing = {r["rrn"]: r for r in db.execute("SELECT rrn, break_type, state FROM recon.breaks")}
         for rrn, (result, detail) in results.items():
+            # New, known, or gone?
             old = existing.get(rrn)
+            # It matches now: an open break clears itself, for example when a late file has arrived.
             if result == "MATCHED":
                 if old and old["state"] == "OPEN":  # It was wrong before and is right now (e.g. a late line arrived).
                     db.execute("""UPDATE recon.breaks SET state = 'AUTO_CLEARED', closed_at = now(), last_seen_run = %s,
                                   detail = %s WHERE rrn = %s""", (run_id, detail, rrn))
                 continue
             if old is None:  # A new break. Ageing starts now.
+                # A new break.
                 db.execute("""INSERT INTO recon.breaks (rrn, break_type, state, first_seen_run, last_seen_run, detail)
                               VALUES (%s, %s, 'OPEN', %s, %s, %s)""", (rrn, result, run_id, run_id, detail))
+            # A known one: update it. A break that a person has closed stays closed.
             elif old["state"] in ("OPEN", "AUTO_CLEARED"):
                 # Still (or again) wrong. The type may change, e.g. TIMING -> MISSING_IN_SETTLEMENT once
                 # the window passes. CAREFUL: opened_at is kept, so the age keeps counting.
@@ -137,12 +154,15 @@ def run(db: psycopg.Connection, switch_url: str = SWITCH_URL, ledger_url: str = 
                               last_seen_run = %s, detail = %s WHERE rrn = %s""", (result, run_id, detail, rrn))
             # ADJUSTED or WRITTEN_OFF breaks stay closed: a person already decided.
         summary = dict(Counter(r for r, _ in results.values()))  # e.g. {"MATCHED": 950, "TIMING": 3}
+        # Save the summary of this run.
         db.execute("UPDATE recon.runs SET finished_at = now(), summary = %s WHERE id = %s", (Jsonb(summary), run_id))
 
+    # Last step: book the settlement money.
     postings = settle_new_cycles(db, results, ledger_url) if post_settlement else []
     return {"run_id": run_id, "up_to_cycle": latest, "summary": summary, "settlements": postings}
 
 
+# Sends one settlement posting per file that has not been settled.
 def settle_new_cycles(db: psycopg.Connection, results: dict[str, tuple[str, str]], ledger_url: str) -> list[dict]:
     """
     For each imported cycle the ledger has not settled yet: add up the file's lines, and the part
@@ -151,10 +171,12 @@ def settle_new_cycles(db: psycopg.Connection, results: dict[str, tuple[str, str]
     """
     done = {r["cycle"] for r in db.execute("SELECT cycle FROM settlement_postings")}  # Read-only view of the ledger.
     answers = []
+    # Oldest day first.
     for f in db.execute("SELECT sha256, cycle FROM recon.settlement_files ORDER BY cycle").fetchall():
         if f["cycle"] in done:
             continue  # Already settled: never twice.
         totals = {"fo": 0, "fi": 0, "mo": 0, "mi": 0}  # file/matched x outward/inward.
+        # Add up: everything in the file, and the part that matched.
         for it in db.execute("SELECT rrn, direction, amount_paise FROM recon.settlement_items WHERE sha256 = %s",
                              (f["sha256"],)):
             side = "o" if it["direction"] == "OUTWARD" else "i"
@@ -163,6 +185,7 @@ def settle_new_cycles(db: psycopg.Connection, results: dict[str, tuple[str, str]
                 totals["m" + side] += it["amount_paise"]  # Only lines we can explain clear our accounts.
         body = {"cycle": f["cycle"], "fileSha256": f["sha256"], "matchedOutwardPaise": totals["mo"],
                 "matchedInwardPaise": totals["mi"], "fileOutwardPaise": totals["fo"], "fileInwardPaise": totals["fi"]}
+        # The LEDGER does the booking. Reconciliation itself can never change money.
         r = httpx.post(f"{ledger_url}/internal/settlement/post", json=body, timeout=30)
         r.raise_for_status()  # 409 = settled differently before: stop and let a person look.
         answers.append({**body, **r.json()})
@@ -176,19 +199,23 @@ def adjust(db: psycopg.Connection, rrn: str, debit_code: str, credit_code: str, 
            written_off: bool, ledger_url: str = LEDGER_URL) -> dict:
     """Asks the ledger for an ADJUSTMENT journal for one OPEN break, then closes the break."""
     brk = db.execute("SELECT break_type, state FROM recon.breaks WHERE rrn = %s", (rrn,)).fetchone()
+    # Only an open break can be adjusted.
     if brk is None or brk["state"] != "OPEN":
         raise ValueError(f"no OPEN break for RRN {rrn}")
     ref = f"BRK-{rrn}-{brk['break_type']}"  # Same break = same reference, so a retry never posts twice.
+    # The reference makes a second click harmless: the ledger books it once.
     body = {"reference": ref, "rrn": rrn, "breakType": brk["break_type"], "debitCode": debit_code,
             "creditCode": credit_code, "amountPaise": amount_paise, "reason": reason}
     r = httpx.post(f"{ledger_url}/internal/adjustments", json=body, timeout=30)
     r.raise_for_status()
+    # Then close the break and note which booking fixed it.
     with db.transaction():
         db.execute("""UPDATE recon.breaks SET state = %s, closed_at = now(), adjustment_ref = %s WHERE rrn = %s""",
                    ("WRITTEN_OFF" if written_off else "ADJUSTED", ref, rrn))
     return r.json()
 
 
+# How long is each break open already? Old ones come first.
 def ageing(db: psycopg.Connection) -> list[dict]:
     """Open breaks with their age in cycles (latest cycle minus the cycle when first seen) and in time."""
     return db.execute("""

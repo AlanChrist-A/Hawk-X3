@@ -69,10 +69,24 @@ uv run hawk live
 | `uv run hawk chaos` | All 12 attack scenarios, 1 to 2 hours. **Wipes first** |
 | `uv run pytest` and `ledger\mvnw.cmd test` | Tests |
 
+## Folders
+
+| Folder | What is inside |
+|---|---|
+| `ledger/` | The bank: Java, Spring Boot, and the database rules in SQL |
+| `src/hawk/` | Python: network simulator, reconciliation, the judge, attacks, data lake, risk model, live bank |
+| `web/` | The page: React and TypeScript |
+| `tests/`, `ledger/src/test/` | Tests |
+| `schemas/`, `connect/` | Event formats and Debezium settings |
+| `infra/aws/`, `loadtest/`, `observe/` | The AWS run, the load test, Prometheus and Grafana |
+
+The code is commented in simple words. `CHANGE ME` marks settings you can change, `CAREFUL` marks lines that protect money. It was built with an AI assistant.
+
 ## Read more
 
 | File | For |
 |---|---|
+| [LEARN.md](docs/LEARN.md) | **Start here.** The whole project from zero, phase by phase, in simple words: what was built, how it works, what broke, how to change it |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Design, rules and flows |
 | [STATUS.md](docs/STATUS.md) | What is done, phase by phase, and every command |
 | [INTERVIEW.md](docs/INTERVIEW.md) | Short answers to the hard questions |

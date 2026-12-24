@@ -1,6 +1,8 @@
 # Hawk X3: Current Status
 
-**Status on Dec 23, 2026:** Phases 0-12 are done. Phase 14's demo is public. Phase 13's AWS run passed on the second try. Tests: 112 Java and 199 Python, all passing on Dec 23. After the load test, the lake was caught up and `hawk prove` passed 22 of 22 (18,458 payments).
+**New here? Start with [LEARN.md](LEARN.md).**
+
+**Status on Dec 23, 2026:** Phases 0-12 are done. Phase 14's demo is public. Phase 13's AWS run passed on the second try. Tests: 112 Java, 207 Python and 5 page tests, all passing on Dec 24. After the load test, the lake was caught up and `hawk prove` passed 22 of 22 (18,458 payments).
 
 | Phase | Result | Details |
 |---|---|---|
@@ -23,14 +25,15 @@ Decisions: [0001](decisions/0001-phase0-stack-and-commit-order.md), [0002](decis
 ## Open
 
 - **Your part, for every phase:** a summary in your own words, a 60-second explain-back, and one small rewrite without AI.
-- The project is not a git repository yet, so nothing has been pushed.
+- **On GitHub since Dec 24, 2026:** https://github.com/AlanChrist-A/Hawk-X3. Before that, the project had no git history, so the first commit holds all phases at once.
+- **Study comments (Dec 24):** simple comments added to nearly every step of the Java, Python, page, test and setup files, and the guide [LEARN.md](LEARN.md). Only comments and line breaks changed: the code without comments was compared with the version before. The migrations `V1` to `V9` were left alone on purpose, because Flyway refuses to start if one of them changes.
 - **Second version of the page (Dec 24):** a scroll story that explains the project without technical words, a large boarding pass, one-click disasters, stamps, money words, new fonts and a runway header. Published on Dec 24 at https://hawk-x3.alanchrist.workers.dev; see [DESIGN.md](../DESIGN.md).
 - **New page (Dec 23, night):** the Control Room is now an airport, built from the user's choice. See [DESIGN.md](../DESIGN.md). New: build your own simulation, follow one payment, a bank model in the browser for the public version.
   - Tried on the real bank: your own payment, ledger crash, lost messages, wrong settlement file, fraud ring and 60 copies of a payment. Mule 1 was stopped 3 seconds after the payment.
   - New in `hawk live`: a simulated reviewer clears honest customers after 20 seconds. Before it, the model had stopped 32 of 40 honest customers in half an hour, because the demo squeezes days of shopping into minutes. The drill does not use it, so the published drill results are unchanged.
   - Tests run after the change: `tests/live` and `tests/test_core_is_pure.py` (16 passed), page tests (5 passed). The full Python and Java suites were not repeated.
   - Published to https://hawk-x3.alanchrist.workers.dev on Dec 24, 2026. To publish a later change: `cd web; npm run build:demo; npx wrangler deploy`.
-- **Plan check (Dec 23, evening):** the design was compared with the code. Added: break ages in the Control Room, `tests/test_core_is_pure.py`, and `.github/workflows/ci.yml`. **The CI file has never run**, because the project is not on GitHub.
+- **Plan check (Dec 23, evening):** the design was compared with the code. Added: break ages in the Control Room, `tests/test_core_is_pure.py`, and `.github/workflows/ci.yml`. The CI file runs on every push to GitHub.
 - **In the design but not built:** ECR, OIDC, Glue, Athena, CloudWatch and an own KMS key on AWS; one chaos button per scenario; Spark snapshots on the page. ARCHITECTURE sections 13 and 19 say so. The add-ons in section 18 were never part of version 1.
 - **Security (Dec 22, 2026):** every service now listens on 127.0.0.1 only: compose ports, and the ledger via `server.address`. Before this, the switch and the ledger API (no login, can create money) were reachable from Public Wi-Fi through the Windows firewall's Docker/Java rules. `hawk recon fetch` also refuses settlement file names that could write outside its inbox. The practice passwords are safe only because of the 127.0.0.1 binding: Phase 13 (AWS) must use real secrets and a login.
 - **Dependency scan (Dec 23, 2026):** 85 Python and 45 Java packages checked against osv.dev, web packages with `npm audit` (0 found). Two hits:

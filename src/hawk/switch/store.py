@@ -40,17 +40,20 @@ CREATE TABLE IF NOT EXISTS switch_txns (
 """
 
 
+# Everything the switch knows is in its own Postgres schema. Hawk's ledger cannot see it.
 class Store:
     """Small wrapper around the switch_sim database."""
 
     def __init__(self, dsn: str) -> None:
         self.dsn = dsn  # Connection string, e.g. postgresql://hawk_switch:...@postgres:5432/switch_sim
 
+    # Opens a connection. Rows come back as dicts.
     def _connect(self) -> psycopg.Connection:
         # autocommit=True: every statement commits on its own. Each function below is ONE
         # statement (or a statement plus a read), so there is no half-finished state to roll back.
         return psycopg.connect(self.dsn, autocommit=True, row_factory=dict_row)
 
+    # Makes the tables if they are not there yet.
     def create_schema(self) -> None:
         """Creates the tables if they are missing. Safe to run on every start."""
         with self._connect() as conn:  # "with" closes the connection even if something fails.
@@ -59,33 +62,39 @@ class Store:
 
     # ---- Phase 5: settlement files ------------------------------------------------------
 
+    # Close a settlement day (see settlement.py).
     def close_cycle(self, faults: dict[str, int], seed: int) -> dict:
         """Closes the next settlement cycle in ONE transaction (see settlement.py)."""
         # autocommit=False here on purpose: close_cycle() commits once, at the very end.
         with psycopg.connect(self.dsn, autocommit=False, row_factory=dict_row) as conn:
             return settlement.close_cycle(conn, faults, seed)
 
+    # One stored file, or None.
     def settlement_file(self, cycle: int) -> dict | None:
         """One cycle's file (name and exact text), or None if that cycle is not closed."""
         with self._connect() as conn:
             return conn.execute("SELECT cycle, file_name, file_text, sha256 FROM settlement_cycles WHERE cycle = %s",
                                 (cycle,)).fetchone()
 
+    # A list of all files, without their text.
     def settlement_files(self) -> list[dict]:
         """Every closed cycle, without the file text."""
         with self._connect() as conn:
             return conn.execute("SELECT cycle, file_name, sha256, cutoff FROM settlement_cycles ORDER BY cycle").fetchall()
 
+    # The answer key.
     def fault_manifest(self) -> list[dict]:
         """The hidden answer key. Only the Phase 5 measurement reads this, never reconciliation."""
         with self._connect() as conn:
             return conn.execute("SELECT * FROM fault_manifest ORDER BY cycle, rrn").fetchall()
 
+    # One payment by its RRN.
     def get(self, rrn: str) -> dict | None:
         """One row of truth, or None if the switch never saw this RRN."""
         with self._connect() as conn:
             return conn.execute("SELECT * FROM switch_txns WHERE rrn = %s", (rrn,)).fetchone()
 
+    # Saves an outward payment. If the RRN exists already, the first answer wins.
     def record_outward(self, rrn: str, payer: str, payee: str, amount_paise: int, status: str,
                        reason: str | None) -> dict:
         """
@@ -95,6 +104,7 @@ class Store:
         never be applied twice, and a late payment can never beat a VOID.
         """
         with self._connect() as conn:
+            # ON CONFLICT DO NOTHING: two requests at the same moment still make only one row.
             conn.execute(
                 """INSERT INTO switch_txns (rrn, direction, payer, payee, amount_paise, status, reason)
                    VALUES (%s, 'OUTWARD', %s, %s, %s, %s, %s)
@@ -103,12 +113,14 @@ class Store:
             )
             return conn.execute("SELECT * FROM switch_txns WHERE rrn = %s", (rrn,)).fetchone()  # The winner.
 
+    # Cancels an RRN, but only if it was never accepted.
     def void(self, rrn: str) -> dict:
         """
         Blocks an RRN forever, unless a payment with it already exists. Returns the row that
         owns the RRN afterwards: VOIDED (we won or it was already voided), or the payment.
         """
         with self._connect() as conn:
+            # If Hawk's payment never arrived, this makes a VOIDED row. A late copy then finds it and is refused.
             conn.execute(
                 """INSERT INTO switch_txns (rrn, direction, status, reason)
                    VALUES (%s, 'OUTWARD', 'VOIDED', 'VOIDED_BY_SENDER')
@@ -117,6 +129,7 @@ class Store:
             )
             return conn.execute("SELECT * FROM switch_txns WHERE rrn = %s", (rrn,)).fetchone()
 
+    # A new inward payment that still has to be delivered.
     def add_inward(self, rrn: str, payer: str, payee: str, amount_paise: int, original_rrn: str | None) -> None:
         """Records an inward payment that still has to be delivered to Hawk."""
         with self._connect() as conn:
@@ -126,6 +139,7 @@ class Store:
                 (rrn, payer, payee, amount_paise, original_rrn),
             )  # The UNIQUE original_rrn raises an error for a second refund of the same payment.
 
+    # Inward payments the ledger has not answered yet.
     def undelivered(self, limit: int = 50) -> list[dict]:
         """Inward payments Hawk has not answered yet, oldest first."""
         with self._connect() as conn:
@@ -133,6 +147,7 @@ class Store:
                 "SELECT * FROM switch_txns WHERE status = 'DELIVERING' ORDER BY created_at LIMIT %s", (limit,)
             ).fetchall()
 
+    # The ledger has answered: write down the result.
     def finish_inward(self, rrn: str, status: str, reason: str | None) -> None:
         """Saves Hawk's final answer for an inward payment (SUCCESS or FAILED)."""
         with self._connect() as conn:
@@ -142,6 +157,7 @@ class Store:
                 (status, reason, rrn),
             )
 
+    # All rows, for the judge.
     def truth(self) -> list[dict]:
         """Every row, for `hawk prove` and the tests. Never used by the ledger."""
         with self._connect() as conn:

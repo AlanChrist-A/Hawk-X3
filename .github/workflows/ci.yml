@@ -2,29 +2,41 @@
 # CAREFUL: written on Dec 23, 2026, before the project was on GitHub, so it has never run. Expect to fix something on the first push.
 # Not here: `hawk chaos` (about an hour) and `hawk live --drill`. Run those by hand.
 name: tests
+# Run on every push and on every pull request.
 on: [push, pull_request]
+# The robot may only read our code.
 permissions:
   contents: read                                # The jobs only read the code.
 
+# Three jobs. They run at the same time on separate machines.
 jobs:
   ledger:                                       # Java tests. Testcontainers starts Postgres and the switch by itself.
     runs-on: ubuntu-latest
+    # Stop if it hangs.
     timeout-minutes: 30
     steps:
+      # Get the code.
       - uses: actions/checkout@v7.0.1
+      # Install Java, and remember downloaded packages for next time.
       - uses: actions/setup-java@v6.3.0
         with: { distribution: temurin, java-version: "25", cache: maven }
+      # All Java tests. They start their own Postgres in Docker.
       - run: sh ./mvnw -B test
         working-directory: ledger
 
   python:                                       # Judge, recon, lake contracts (including old-event compatibility), risk, switch.
     runs-on: ubuntu-latest
+    # Stop if it hangs.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
+      # Install uv.
       - uses: astral-sh/setup-uv@v10.4.2
+      # Some Python tests need a real database.
       - run: docker compose --env-file versions.env --profile core up -d --wait postgres
+      # --locked = exactly the versions from uv.lock.
       - run: uv sync --locked --group risk
+      # All Python tests.
       - run: uv run --group risk pytest tests -q
 
   web:                                          # The Control Room must type-check and build.
@@ -32,7 +44,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
+      # Install Node.
       - uses: actions/setup-node@v7.2.0
         with: { node-version: "24" }
+      # npm ci = exactly the versions from package-lock.json. Then test and build.
       - run: npm ci && npm test && npm run build
         working-directory: web
