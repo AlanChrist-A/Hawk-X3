@@ -1,0 +1,24 @@
+{
+  "lock": 2,
+  "why": "lock 1 was too easy: honest customers almost never received large sums (Decision 0011, section 3)",
+  "seed": 7,
+  "train_days": [
+    0,
+    34
+  ],
+  "validation_days": [
+    35,
+    44
+  ],
+  "test_days": [
+    45,
+    59
+  ],
+  "held_out_patterns": [
+    "circular",
+    "dormant"
+  ],
+  "payments": 228292,
+  "attacks": 180,
+  "fingerprint": "9c3de836c42e897d90b220baa3c37385bd28b8788f7b0826728789f77f3d1c1c"
+}

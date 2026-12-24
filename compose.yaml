@@ -1,0 +1,276 @@
+# =============================================================================
+# compose.yaml - the Hawk X3 local stack (Phase 3 version: adds the UPI switch).
+#
+# What this file does: starts the services Hawk X3 needs as Docker containers.
+# Why it exists: one command brings the whole stack up the same way every time.
+# What it uses: versions.env for image versions, db/init for first-start SQL,
+#   src/hawk/phase0/iceberg_smoke.py for the Spark test.
+# Run it with:
+#   docker compose --env-file versions.env --profile core up -d     (Postgres + Kafka + Debezium)
+#   docker compose --env-file versions.env --profile lake run --rm spark-iceberg-smoke
+# CAREFUL: every published port starts with 127.0.0.1, so only this laptop can reach it. A bare
+# "5432:5432" listens on ALL network cards, and the Windows firewall lets Docker through on Public
+# Wi-Fi: anyone nearby could then log in with the practice passwords below (found Dec 22, 2026).
+# Safe to change: the memory limits (CHANGE ME) and host ports. Be careful with
+#   the Postgres WAL settings, because Debezium depends on them.
+#
+# Profiles = named groups of services. A service only starts when its profile is
+#   asked for, so the laptop never runs everything at once (RAM is tight).
+# =============================================================================
+
+name: hawk-x3                                   # Prefix for container, network and volume names.
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # Postgres: the database. Later it holds the ledger; in Phase 0 it holds a
+  # simple test table plus the Iceberg catalog database.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: ${POSTGRES_IMAGE}                    # Exact version comes from versions.env.
+    profiles: ["core", "lake"]                  # Needed by both the CDC test and the Spark test.
+    environment:
+      POSTGRES_USER: hawk                       # Admin user created on first start.
+      # CAREFUL: local-only practice password. Never reuse it anywhere real.
+      # Later phases give Debezium and the ledger their own least-privilege users.
+      POSTGRES_PASSWORD: hawk_local_only
+      POSTGRES_DB: hawk                         # Main database created on first start.
+    command:                                    # Extra Postgres settings passed at startup.
+      - postgres
+      - -c
+      - wal_level=logical                       # WAL = Postgres's change diary. "logical" lets Debezium read row changes from it.
+      - -c
+      - max_replication_slots=4                 # A slot = Debezium's bookmark in the WAL. 4 leaves room for later connectors.
+      - -c
+      - max_wal_senders=4                       # Connections allowed to stream WAL out. Must be >= slots in use.
+      - -c
+      # CAREFUL: a slot keeps WAL until Debezium reads it. If Debezium stays down,
+      # WAL could fill the disk. This cap drops the slot's claim past 1 GB instead.
+      # CHANGE ME: bigger = Debezium can be down longer; smaller = less disk risk.
+      - max_slot_wal_keep_size=1GB
+    ports:
+      - "127.0.0.1:5442:5432"                   # 5442 on the laptop: another project's Postgres already owns 5432 there. Containers still use postgres:5432.
+    volumes:
+      - pgdata:/var/lib/postgresql/data         # Named volume so data survives container restarts.
+      - ./db/init:/docker-entrypoint-initdb.d:ro  # SQL files here run once, on the very first start.
+    healthcheck:                                # Docker asks "are you ready?" on a timer.
+      # pg_isready = Postgres's own readiness check. CAREFUL: -h 127.0.0.1 makes it ask over TCP.
+      # On a fresh volume Postgres first runs its init scripts on a TEMPORARY server that only
+      # listens on a local socket, then restarts. Over the socket that temporary server looks
+      # "ready", and the switch connected during the restart and crashed (found in Phase 6, Dec 5, 2026).
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U hawk -d hawk"]
+      interval: 5s                              # Ask every 5 seconds.
+      timeout: 3s                               # Count as failed if no answer in 3 seconds.
+      retries: 20                               # Give up after 20 failures (about 100 seconds).
+    mem_limit: 350m                             # CHANGE ME: RAM cap from the plan's budget. Too low = Postgres gets killed.
+
+  # ---------------------------------------------------------------------------
+  # Kafka: one broker in KRaft mode (it is its own controller, so no ZooKeeper).
+  # ---------------------------------------------------------------------------
+  kafka:
+    image: ${KAFKA_IMAGE}                       # Exact version comes from versions.env.
+    profiles: ["core"]                          # Only the CDC stack needs Kafka in Phase 0.
+    environment:
+      KAFKA_NODE_ID: 1                          # This server's ID. We only have one.
+      KAFKA_PROCESS_ROLES: broker,controller    # One process does both jobs: store messages AND manage the cluster.
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093   # Who votes on cluster decisions: just node 1.
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER    # Which listener is for controller traffic.
+      # Listeners = network doors. INTERNAL for containers, HOST for programs on your laptop.
+      KAFKA_LISTENERS: INTERNAL://:9092,HOST://:29092,CONTROLLER://:9093
+      # Advertised = the address Kafka tells clients to reconnect to. It must be reachable by them.
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,HOST://127.0.0.1:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT  # No TLS locally.
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL  # Door used between brokers (matters later if we add more).
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1   # Only 1 broker, so internal topics can keep only 1 copy.
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1  # Same reason as above.
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1      # Same reason as above.
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0   # Start consumers immediately instead of waiting 3 seconds.
+      KAFKA_HEAP_OPTS: "-Xms128m -Xmx384m"        # CHANGE ME: Java memory for Kafka. Too small = slow or crashes.
+    ports:
+      - "127.0.0.1:29092:29092"                           # Lets the Python crash-test consumer on your laptop reach Kafka.
+    volumes:
+      - kafkadata:/var/lib/kafka/data           # Keep messages across restarts (needed for the crash test).
+    healthcheck:
+      # Kafka opens its internal door (9092) only after the broker is ready, so "can I connect?" is enough.
+      # CAREFUL: do not go back to Kafka's own command-line tools here. Each check started a whole Java program;
+      # on a busy laptop that took over 10 seconds, and a healthy Kafka was called broken (Dec 22, 2026).
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+    mem_limit: 800m                             # CHANGE ME: RAM cap from the plan's budget.
+
+  # ---------------------------------------------------------------------------
+  # Kafka Connect + Debezium: watches Postgres's WAL and publishes changes to Kafka.
+  # ---------------------------------------------------------------------------
+  connect:
+    image: ${DEBEZIUM_CONNECT_IMAGE}            # Exact version comes from versions.env.
+    profiles: ["core"]
+    depends_on:                                 # Start only after these report healthy.
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092             # Where Kafka is, from inside the Docker network.
+      GROUP_ID: hawk-connect                    # Name of this Connect cluster.
+      CONFIG_STORAGE_TOPIC: _connect_configs    # Kafka topic that stores connector settings.
+      OFFSET_STORAGE_TOPIC: _connect_offsets    # Kafka topic that stores Debezium's saved WAL position.
+      STATUS_STORAGE_TOPIC: _connect_status     # Kafka topic that stores connector health.
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1   # Only 1 broker exists, so 1 copy.
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1   # Same.
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1   # Same.
+      # Find plugins from their ServiceLoader manifests instead of scanning every jar's classes.
+      # Found in Phase 6 (Dec 5, 2026): the full scan made a restarted Connect take 167 s under load,
+      # longer than the chaos test's 180 s healing window allows once it also has to rejoin.
+      CONNECT_PLUGIN_DISCOVERY: service_load
+      # Found by chaos (Dec 23, 2026): after Kafka was killed, Connect came back but gave Debezium no work
+      # for 300 s (Connect's default). That wait helps a cluster whose lost worker may return soon. We
+      # have ONE worker, so nobody else can do the work and waiting only delays every event by 5 minutes.
+      CONNECT_SCHEDULED_REBALANCE_MAX_DELAY_MS: 10000   # CHANGE ME: raise it if you ever run 2 or more Connect workers.
+      HEAP_OPTS: "-Xms128m -Xmx384m"            # CHANGE ME: Java memory for Connect + Debezium.
+    ports:
+      - "127.0.0.1:8083:8083"                             # Connect's REST API, used to register connectors.
+    mem_limit: 700m                             # CHANGE ME: RAM cap from the plan's budget.
+
+  # ---------------------------------------------------------------------------
+  # UPI Switch Simulator (Phase 3): plays the payment network and other banks, and keeps
+  # the network TRUTH in its own switch_sim database (see db/init/03-switch-db.sql).
+  # Start only what Phase 3 needs (no Kafka):
+  #   docker compose --env-file versions.env --profile core up -d --build postgres switch
+  # ---------------------------------------------------------------------------
+  switch:
+    build:
+      context: ./src                            # Small build context: only our Python code.
+      dockerfile: hawk/switch/Dockerfile        # Path inside that context.
+    profiles: ["core"]
+    depends_on:
+      postgres:
+        condition: service_healthy              # Its truth lives in Postgres.
+    environment:
+      # CAREFUL: local-only practice password (same as in 03-switch-db.sql).
+      SWITCH_DB_DSN: postgresql://hawk_switch:switch_local_only@postgres:5432/switch_sim
+      # Where the ledger listens. The ledger runs on your laptop (outside Docker), and
+      # host.docker.internal is Docker's name for "the laptop". CHANGE ME if the ledger moves.
+      LEDGER_URL: http://host.docker.internal:8080
+    extra_hosts:
+      - "host.docker.internal:host-gateway"     # Makes that name work on Linux too (Docker Desktop has it already).
+    ports:
+      - "127.0.0.1:8090:8090"                             # CAREFUL: admin endpoints have no login; 127.0.0.1 keeps them off the Wi-Fi.
+    healthcheck:
+      # Python is in the image, so use it to call /healthz (the slim image has no curl).
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8090/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 120m                             # CHANGE ME: RAM cap from the plan's budget.
+    restart: on-failure                         # Second guard: if Postgres was not really ready, try again.
+
+  # ---------------------------------------------------------------------------
+  # Spark + Iceberg smoke test: runs once, writes one Iceberg table, then exits.
+  # Run with: docker compose --env-file versions.env --profile lake run --rm spark-iceberg-smoke
+  # ---------------------------------------------------------------------------
+  spark-iceberg-smoke:
+    image: ${SPARK_IMAGE}                       # Exact version comes from versions.env.
+    profiles: ["lake"]                          # Never starts with the core stack.
+    depends_on:
+      postgres:
+        condition: service_healthy              # Iceberg's catalog lives in Postgres.
+    user: "0"                                   # CAREFUL: runs as root so it can write the bind-mounted folders. Local test only.
+    environment:
+      HOME: /tmp                                # Spark and Ivy want a writable home folder.
+    command:
+      - /opt/spark/bin/spark-submit             # Spark's launcher for a job.
+      - --master
+      - local[2]                                # Run Spark inside this one container using 2 CPU threads.
+      - --driver-memory
+      - 1g                                      # CHANGE ME: Spark's Java memory. Too low = OutOfMemoryError.
+      - --conf
+      - spark.jars.ivy=/ivy                     # Where downloaded jars are cached (a volume, so the second run is fast).
+      - --packages
+      - ${ICEBERG_SPARK_RUNTIME},${POSTGRES_JDBC}  # Download Iceberg's plugin and the Postgres driver from Maven Central.
+      - /work/src/hawk/phase0/iceberg_smoke.py  # The PySpark job to run.
+    volumes:
+      - ./src:/work/src:ro                      # Our code, read-only inside the container.
+      - ./data/warehouse:/warehouse             # Iceberg data files land here, so you can look at them on your laptop.
+      - ivycache:/ivy                           # Jar download cache.
+    mem_limit: 1800m                            # CHANGE ME: RAM cap from the plan's budget.
+
+  # ---------------------------------------------------------------------------
+  # Phase 7: the Spark lakehouse jobs (Kafka -> Iceberg bronze). Runs once, catches up, exits.
+  # Run through the host runner:  uv run hawk lake bronze      (or: uv run hawk lake selftest)
+  # By hand: docker compose --env-file versions.env --profile core --profile lake run --rm spark-lake
+  # Any other job: ... run --rm spark-lake /work/src/hawk/lake/<job>.py [args]
+  # ---------------------------------------------------------------------------
+  spark-lake:
+    image: ${SPARK_IMAGE}                       # Same Spark as the Phase 0 smoke test.
+    profiles: ["lake"]                          # Never starts with the core stack; started per catch-up run.
+    depends_on:
+      postgres:
+        condition: service_healthy              # The Iceberg catalog lives in Postgres.
+    user: "0"                                   # CAREFUL: root, so it can write the bind-mounted folders. Local only.
+    environment:
+      HOME: /tmp                                # Spark and Ivy want a writable home folder.
+      KAFKA_BOOTSTRAP: kafka:9092               # Kafka's door for containers.
+      HAWK_BRONZE_MAX_OFFSETS: "2000"           # CHANGE ME: messages per micro-batch.
+      # Test-only crash points (left empty in normal runs; the kill test sets them with -e):
+      HAWK_BRONZE_PAUSE: ""
+      HAWK_BRONZE_PAUSE_NTH: "1"
+    entrypoint:                                 # The launcher and its settings; the job file is the "command".
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[2]                                # Spark inside this one container, 2 CPU threads.
+      - --driver-memory
+      - 1g                                      # CHANGE ME: Spark's Java memory (Phase 0 peak was about 0.8 GB).
+      - --conf
+      - spark.jars.ivy=/ivy                     # Jar download cache (a volume, so later runs start fast).
+      - --packages
+      - ${ICEBERG_SPARK_RUNTIME},${POSTGRES_JDBC},${SPARK_KAFKA}
+    command: ["/work/src/hawk/lake/bronze_job.py"]   # Default job: the bronze catch-up run.
+    volumes:
+      - ./src:/work/src:ro                      # Our code, read-only.
+      - ./schemas:/work/schemas:ro              # The event contracts the validator reads.
+      - ./tests/lake:/work/tests/lake:ro        # The agreed cases for --selftest.
+      - ./data/warehouse:/warehouse             # Iceberg data and metadata files (prove reads them from the laptop).
+      - ./data/lake:/lake                       # Spark's checkpoint and the test pause marker.
+      - ivycache:/ivy
+    mem_limit: 1800m                            # CHANGE ME: RAM cap from the plan's budget.
+
+  # ---------------------------------------------------------------------------
+  # Phase 12, optional: Prometheus + Grafana. They read the Control API (uv run hawk live must be running).
+  #   docker compose --env-file versions.env --profile observe up -d      then open http://localhost:3300
+  # ---------------------------------------------------------------------------
+  prometheus:
+    image: ${PROMETHEUS_IMAGE}
+    profiles: ["observe"]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=6h"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./observe/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    mem_limit: 150m                             # CHANGE ME: RAM cap from the plan's budget.
+
+  grafana:
+    image: ${GRAFANA_IMAGE}
+    profiles: ["observe"]
+    environment:
+      # Read-only for everybody and no login page: there is no admin password to leak.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"    # Otherwise it downloads plugins from the internet at every start.
+    volumes:
+      - ./observe/grafana/provision.yml:/etc/grafana/provisioning/datasources/hawk.yml:ro
+      - ./observe/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/hawk.yml:ro
+      - ./observe/grafana/hawk.json:/var/lib/grafana/dashboards/hawk.json:ro
+    ports:
+      - "127.0.0.1:3300:3000"                   # 3300, because 3000 is popular with other projects.
+    mem_limit: 200m                             # CHANGE ME: RAM cap from the plan's budget.
+
+volumes:                                        # Named volumes = Docker-managed storage that outlives containers.
+  pgdata:                                       # Postgres data.
+  kafkadata:                                    # Kafka messages.
+  ivycache:                                     # Spark's jar cache.

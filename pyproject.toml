@@ -1,0 +1,52 @@
+# =============================================================================
+# pyproject.toml - the Python side of Hawk X3 (simulators, tests, data jobs).
+#
+# What this file does: lists the Python version and libraries the project needs.
+# Who uses it: uv (the Python package manager). Run code with: uv run python -m hawk....
+# Safe to change: add libraries with `uv add <name>`, which also updates uv.lock.
+# =============================================================================
+
+[project]
+name = "hawk"                                  # Package name; code lives in src/hawk/.
+version = "0.0.1"                              # Project version; bump when you release.
+description = "Hawk X3: a simulated UPI-style bank ledger with CDC, reconciliation and risk."
+requires-python = ">=3.12"                     # Python 3.12 or newer, as planned.
+dependencies = [
+    "confluent-kafka>=2.6",                    # Fast Kafka client (wraps librdkafka); used by the crash-test consumer.
+    "fastapi>=0.165.0",                        # Web framework for the UPI Switch Simulator (Phase 3).
+    "fastavro>=1.10",                          # Reads Iceberg manifest files (Avro): how prove finds the bronze data files.
+    "httpx>=0.29.0",                           # HTTP client: the switch pushes inward payments to the ledger; the kill test calls the API.
+    "psycopg[binary]>=3.2",                    # Postgres driver for Python; [binary] = ready-built, no compiler needed.
+    "pyarrow>=20",                             # Reads Parquet data files: prove checks bronze without Spark.
+    "uvicorn>=0.55.0",                         # The web server that runs the FastAPI switch.
+]
+
+[project.scripts]                              # Phase 6: commands installed with the package.
+hawk = "hawk.cli:main"                         # `uv run hawk prove`, `uv run hawk chaos`, `uv run hawk recon ...`.
+
+[build-system]                                 # How uv turns src/hawk into an installable package.
+requires = ["hatchling"]                       # Hatchling = a simple, standard build tool.
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hawk"]                        # Tell Hatchling our code is in src/hawk (the "src layout").
+
+[dependency-groups]                            # Libraries for development only (not shipped).
+dev = [
+    "pytest>=9.2.0",                           # Python test runner, used for the switch tests.
+]
+risk = [                                       # Phases 9-12: `uv sync --group risk`. Kept apart: torch alone is about 500 MB.
+    "lightgbm>=4.7",                           # Gradient-boosted trees: the risk model. Its own pred_contrib gives SHAP values.
+    "mlflow-skinny>=3",                        # Experiment diary: which settings gave which result.
+    "networkx>=3.7",                           # Graph algorithms for the money network.
+    "numpy>=2.5",                              # Fast arrays.
+    "torch>=2.16",                             # Only the Phase 11 GNN challenger uses it (CPU).
+]
+
+[tool.uv.sources]                              # On Linux (the AWS machine) take torch without several GB of GPU libraries.
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true                                # Only torch comes from here, nothing else.
