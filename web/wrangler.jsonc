@@ -1,0 +1,7 @@
+// Cloudflare settings for the public demo: static files only, no server code. The bank model runs in the visitor's browser; the recorded drill is included.
+// Deploy (after `npm run build:demo`):  npx wrangler deploy      Live at https://hawk-x3.alanchrist.workers.dev
+{
+  "name": "hawk-x3", // CHANGE ME: the project name on Cloudflare, part of the web address.
+  "compatibility_date": "2026-12-07", // Cloudflare behaves as it did on this date.
+  "assets": { "directory": "./dist-demo" } // CAREFUL: only this folder is uploaded. Never point it at the project folder.
+}

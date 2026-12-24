@@ -1,0 +1,68 @@
+# =============================================================================
+# application.yaml - settings for the Ledger Service.
+#
+# What this file does: tells Spring where the database is and which logins to use.
+# Two logins on purpose (least privilege):
+#   * Flyway runs migrations as the database OWNER (can create tables and triggers).
+#   * The app itself connects as hawk_ledger, which owns nothing, cannot delete or edit
+#     history, and cannot switch off triggers. Migration V3 creates it.
+# Who uses it: Spring Boot at startup. Tests replace the URL and owner login with a
+#   throwaway Testcontainers Postgres (see TestcontainersConfiguration.java).
+# Safe to change: URLs and user names. Passwords come from environment variables; the
+#   fallbacks after ":" are for this laptop only.
+# =============================================================================
+
+server:
+  address: ${HAWK_LEDGER_BIND:127.0.0.1}                    # CAREFUL: the API has no login; only this laptop may reach it. The switch container still can (host.docker.internal).
+spring:
+  application:
+    name: hawk-ledger                                        # Name shown in logs.
+  datasource:
+    # CHANGE ME: the "ledger" database inside the compose.yaml Postgres (kept apart from the Phase 0 test data).
+    url: jdbc:postgresql://localhost:5442/ledger
+    username: hawk_ledger                                    # The limited app login.
+    password: ${HAWK_LEDGER_APP_PASSWORD:ledger_app_local_only}  # CAREFUL: set the env var anywhere but this laptop.
+    hikari:
+      maximum-pool-size: 10                                  # CHANGE ME: max open database connections. More = more parallel payments, more Postgres RAM.
+  flyway:
+    locations: classpath:db/migration                        # Where V1__, V2__, V3__ live.
+    user: ${HAWK_DB_OWNER:hawk}                              # Migrations run as the owner...
+    password: ${HAWK_DB_OWNER_PASSWORD:hawk_local_only}      # ...with the owner's password (local fallback).
+    placeholders:                                            # Values Flyway pastes into ${...} inside the SQL files.
+      ledgerAppUser: hawk_ledger                             # Must match spring.datasource.username above.
+      ledgerAppPassword: ${spring.datasource.password}       # The app login's password, set once when V3 creates it.
+      cdcUser: hawk_cdc                                      # Debezium's login (V5). Must match connect/hawk-outbox-connector.json.
+      cdcPassword: ${HAWK_CDC_PASSWORD:cdc_local_only}       # CAREFUL: local-only fallback; set the env var anywhere else.
+      reconUser: hawk_recon                                  # The reconciliation engine's read-only login (V6).
+      reconPassword: ${HAWK_RECON_PASSWORD:recon_local_only} # CAREFUL: local-only fallback; set the env var anywhere else.
+      auditUser: hawk_audit                                  # Phase 6: `hawk prove`'s login. Reads everything, writes nothing (V7).
+      riskUser: hawk_risk                                    # Phase 12: the risk worker's login. Writes alerts, nothing else (V9).
+      riskPassword: ${HAWK_RISK_PASSWORD:risk_local_only}    # CAREFUL: local-only fallback; set the env var anywhere else.
+      auditPassword: ${HAWK_AUDIT_PASSWORD:audit_local_only} # CAREFUL: local-only fallback; set the env var anywhere else.
+
+# -----------------------------------------------------------------------------
+# Phase 3: the UPI switch and the recovery worker.
+# -----------------------------------------------------------------------------
+hawk:
+  switch:
+    base-url: ${HAWK_SWITCH_URL:http://localhost:8090}       # CHANGE ME: where the switch simulator listens (compose.yaml "switch").
+    connect-timeout: 1s                                      # CHANGE ME: give up if the switch cannot be reached at all.
+    # CHANGE ME: how long a payment waits for the switch's answer. Longer = fewer PENDING payments,
+    # but customers wait longer and more threads are tied up when the switch is slow.
+    read-timeout: 3s
+  recovery:
+    enabled: true                                            # Run the recovery timer. Tests turn it off and call runOnce().
+    every: 2s                                                # CHANGE ME: pause between recovery runs.
+    batch-size: 50                                           # CHANGE ME: payments claimed per run.
+    # CAREFUL: recovery must not look at a payment whose live switch call may still be waiting.
+    # Keep this LONGER than read-timeout above.
+    first-check-after: 10s
+    backoff-base: 1s                                         # First wait between status checks; doubles each time (1s, 2s, 4s ...).
+    backoff-max: 60s                                         # CHANGE ME: longest wait between checks.
+    # CAREFUL: the "safe window". A lost request might still be travelling, so we only VOID an
+    # RRN the switch has never seen after this long. Too short = we could void a payment that
+    # was about to land (safe, but the customer's payment fails); too long = money stuck longer.
+    void-after: 60s
+    alert-after: 15m                                         # CHANGE ME: log a STUCK warning for anything PENDING this long.
+  crash-points:
+    enabled: false                                           # CAREFUL: must stay false outside tests (see CrashPoints.java).

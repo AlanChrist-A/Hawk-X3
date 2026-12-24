@@ -1,0 +1,38 @@
+# ci.yml - runs every test on GitHub after each push.
+# CAREFUL: written on Dec 23, 2026, before the project was on GitHub, so it has never run. Expect to fix something on the first push.
+# Not here: `hawk chaos` (about an hour) and `hawk live --drill`. Run those by hand.
+name: tests
+on: [push, pull_request]
+permissions:
+  contents: read                                # The jobs only read the code.
+
+jobs:
+  ledger:                                       # Java tests. Testcontainers starts Postgres and the switch by itself.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6.3.0
+        with: { distribution: temurin, java-version: "25", cache: maven }
+      - run: sh ./mvnw -B test
+        working-directory: ledger
+
+  python:                                       # Judge, recon, lake contracts (including old-event compatibility), risk, switch.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: docker compose --env-file versions.env --profile core up -d --wait postgres
+      - run: uv sync --locked --group risk
+      - run: uv run --group risk pytest tests -q
+
+  web:                                          # The Control Room must type-check and build.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with: { node-version: "24" }
+      - run: npm ci && npm test && npm run build
+        working-directory: web

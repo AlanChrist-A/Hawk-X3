@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hawk/ledger.entry.posted/v1",
+  "title": "ledger.entry.posted v1 - one line of a journal (topic hawk.ledger.entries.v1). Written by the V5 trigger hawk_outbox_entry. Rule: only ADD optional fields; renaming or removing one needs a v2 schema and topic.",
+  "type": "object",
+  "required": ["event_id", "event_type", "schema_version", "occurred_at", "journal_id", "entry_id",
+               "account_id", "side", "amount_paise"],
+  "$comment": "Nullable fields are NOT required: Debezium's JSON expansion drops fields whose value is null.",
+  "properties": {
+    "event_id": {"type": "string", "description": "UUIDv7, same as the outbox row id"},
+    "event_type": {"const": "ledger.entry.posted"},
+    "schema_version": {"const": 1},
+    "occurred_at": {"type": "string"},
+    "payment_id": {"type": ["string", "null"], "description": "NULL for deposits"},
+    "journal_id": {"type": "string"},
+    "journal_kind": {"type": "string"},
+    "entry_id": {"type": "string"},
+    "account_id": {"type": "string", "description": "ID only, never a name or phone number"},
+    "account_seq": {"type": ["integer", "null"], "description": "1, 2, 3 ... per customer/merchant account; NULL for system accounts"},
+    "side": {"enum": ["D", "C"]},
+    "amount_paise": {"type": "integer", "minimum": 1},
+    "balance_after": {"type": ["integer", "null"]},
+    "trace_id": {"type": ["string", "null"]}
+  }
+}

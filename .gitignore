@@ -1,0 +1,25 @@
+# Local test output and Iceberg data files: generated, large, and rebuilt by the tests.
+data/
+# Python virtual environment and caches made by uv and Python.
+.venv/
+__pycache__/
+# Java build output made by Maven (rebuilt by ./mvnw).
+ledger/target/
+# Control Room build output and downloaded packages (rebuilt by npm).
+web/node_modules/
+web/dist/
+web/dist-demo/
+# Terraform: provider downloads, state (it can hold secrets) and the packed code.
+**/.terraform/
+*.tfstate*
+*.tfvars
+infra/aws/hawk.zip
+
+# Cloudflare: local cache of wrangler.
+web/.wrangler/
+# Tool caches, editor settings and logs of this laptop. Nobody else needs them.
+.local/
+.impeccable/
+.claude/
+.pytest_cache/
+.wrangler/

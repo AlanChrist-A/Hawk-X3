@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  pom.xml - the build file for the Hawk X3 Ledger Service (Java).
+
+  What this file does: tells Maven (Java's build tool) which Java version and libraries to use,
+    and how to compile and test the code.
+  Why it exists: one file describes the whole Java build, so anyone can run ./mvnw test and get the same result.
+  Who uses it: the Maven Wrapper (mvnw / mvnw.cmd), which downloads the exact Maven version for you.
+  Safe to change: add libraries here. Versions of Spring-managed libraries come from the parent below,
+    so do not add version numbers to them unless you have a reason.
+  Generated base: start.spring.io (Spring Initializr), then trimmed and commented.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+	<modelVersion>4.0.0</modelVersion> <!-- Version of the pom format itself. Always 4.0.0. -->
+
+	<!-- Parent = Spring Boot's ready-made settings. It also picks matching versions for every Spring-managed library. -->
+	<parent>
+		<groupId>org.springframework.boot</groupId>
+		<artifactId>spring-boot-starter-parent</artifactId>
+		<version>4.2.0</version> <!-- Spring Boot 4.2.0, newest release on Maven Central on 2026-12-02. -->
+		<relativePath/> <!-- Fetch the parent from Maven Central, not from a local folder. -->
+	</parent>
+
+	<groupId>com.hawkx3</groupId> <!-- Our organisation name, written backwards like a web domain. -->
+	<artifactId>ledger</artifactId> <!-- This module's name. -->
+	<version>0.0.1-SNAPSHOT</version> <!-- SNAPSHOT = work in progress, not a release. -->
+	<name>ledger</name>
+	<description>Hawk X3 Ledger Service: double-entry ledger with database guards</description>
+
+	<properties>
+		<java.version>25</java.version> <!-- Compile for Java 25 (installed on this laptop). -->
+		<tomcat.version>11.0.29</tomcat.version> <!-- Newer than Spring Boot 4.2.0 brings: fixes CVE-2026-118028. Remove once Boot itself has 11.0.29+. -->
+		<!--
+		  Extra JVM options for the test run (Maven Surefire reads ${argLine}).
+		  CAREFUL: Windows reports India's time zone by its old name "Asia/Calcutta", and Postgres 16.16
+		  refuses to connect with it (found in our first Phase 1 test run). Running in UTC avoids that, and
+		  is the normal choice for money systems anyway: one clock, no daylight-saving surprises.
+		-->
+		<argLine>-Duser.timezone=UTC</argLine>
+	</properties>
+
+	<dependencies>
+		<!-- JDBC = plain SQL access from Java. Gives us JdbcClient, connection pooling (HikariCP) and transactions. -->
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-jdbc</artifactId>
+		</dependency>
+		<!-- Spring MVC = the HTTP API (controllers, JSON in and out, embedded Tomcat web server). -->
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-webmvc</artifactId>
+		</dependency>
+		<!-- Flyway = runs our numbered SQL files (V1__, V2__ ...) once each, in order, on startup. -->
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-flyway</artifactId>
+		</dependency>
+		<!-- Flyway's Postgres support (Flyway splits database support into separate modules). -->
+		<dependency>
+			<groupId>org.flywaydb</groupId>
+			<artifactId>flyway-database-postgresql</artifactId>
+		</dependency>
+		<!-- The Postgres JDBC driver. "runtime" = needed to run, not to compile, because we only use standard JDBC. -->
+		<dependency>
+			<groupId>org.postgresql</groupId>
+			<artifactId>postgresql</artifactId>
+			<scope>runtime</scope>
+		</dependency>
+
+		<!-- Test-only libraries ("test" scope = never shipped in the app). -->
+		<!-- JUnit 5, AssertJ and Spring test support for JDBC code. -->
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-jdbc-test</artifactId>
+			<scope>test</scope>
+		</dependency>
+		<!-- Spring test support for Flyway. -->
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-flyway-test</artifactId>
+			<scope>test</scope>
+		</dependency>
+		<!-- Lets Spring point its datasource at a Testcontainers database automatically (@ServiceConnection). -->
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-testcontainers</artifactId>
+			<scope>test</scope>
+		</dependency>
+		<!-- MockMvc = calls our HTTP API inside the test, without opening a real network port. -->
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-webmvc-test</artifactId>
+			<scope>test</scope>
+		</dependency>
+		<!-- jqwik = property-based testing: generates many random inputs and shrinks a failure to the smallest example. -->
+		<dependency>
+			<groupId>net.jqwik</groupId>
+			<artifactId>jqwik</artifactId>
+			<version>1.10.2</version> <!-- Not managed by Spring Boot, so pinned here. Newest on Maven Central, 2026-12-02. -->
+			<scope>test</scope>
+		</dependency>
+		<!-- Lets jqwik property tests use Spring beans (@Autowired) and the Testcontainers database. -->
+		<dependency>
+			<groupId>net.jqwik</groupId>
+			<artifactId>jqwik-spring</artifactId>
+			<version>0.12.0</version> <!-- Newest on Maven Central, 2026-12-02. -->
+			<scope>test</scope>
+		</dependency>
+		<!-- Testcontainers = starts a real, throwaway Postgres in Docker for each test run. -->
+		<dependency>
+			<groupId>org.testcontainers</groupId>
+			<artifactId>testcontainers-junit-jupiter</artifactId>
+			<scope>test</scope>
+		</dependency>
+		<!-- Testcontainers' ready-made Postgres container. -->
+		<dependency>
+			<groupId>org.testcontainers</groupId>
+			<artifactId>testcontainers-postgresql</artifactId>
+			<scope>test</scope>
+		</dependency>
+	</dependencies>
+
+	<build>
+		<plugins>
+			<!-- Spring Boot's Maven plugin: builds a runnable jar and adds `./mvnw spring-boot:run`. -->
+			<plugin>
+				<groupId>org.springframework.boot</groupId>
+				<artifactId>spring-boot-maven-plugin</artifactId>
+			</plugin>
+		</plugins>
+	</build>
+</project>

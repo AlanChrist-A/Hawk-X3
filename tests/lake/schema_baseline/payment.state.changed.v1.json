@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hawk/payment.state.changed/v1",
+  "title": "payment.state.changed v1 - a payment was created or changed state (topic hawk.ledger.payments.v1). Written by the V5 trigger hawk_outbox_payment. Rule: only ADD optional fields; renaming or removing one needs a v2 schema and topic.",
+  "type": "object",
+  "required": ["event_id", "event_type", "schema_version", "occurred_at", "payment_id", "payment_type",
+               "to_state", "version", "amount_paise"],
+  "$comment": "Nullable fields are NOT required: Debezium's JSON expansion drops fields whose value is null.",
+  "properties": {
+    "event_id": {"type": "string"},
+    "event_type": {"const": "payment.state.changed"},
+    "schema_version": {"const": 1},
+    "occurred_at": {"type": "string"},
+    "payment_id": {"type": "string"},
+    "payment_type": {"enum": ["ON_US", "OUTWARD", "INWARD"]},
+    "from_state": {"type": ["string", "null"], "description": "NULL when the payment was created"},
+    "to_state": {"enum": ["PENDING", "POSTED", "FAILED", "REVERSED", "REFUNDED"]},
+    "version": {"type": "integer", "description": "Grows with every change; can jump, never goes back"},
+    "amount_paise": {"type": "integer", "minimum": 1},
+    "from_account": {"type": ["string", "null"]},
+    "to_account": {"type": ["string", "null"]},
+    "rrn": {"type": ["string", "null"]},
+    "failure_reason": {"type": ["string", "null"]},
+    "original_payment_id": {"type": ["string", "null"]},
+    "trace_id": {"type": ["string", "null"]}
+  }
+}

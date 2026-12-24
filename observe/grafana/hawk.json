@@ -1,0 +1,191 @@
+{
+ "uid": "hawk",
+ "title": "Hawk X3",
+ "timezone": "Asia/Kolkata",
+ "refresh": "5s",
+ "time": {
+  "from": "now-15m",
+  "to": "now"
+ },
+ "schemaVersion": 39,
+ "panels": [
+  {
+   "id": 1,
+   "title": "Debits minus credits (must be 0)",
+   "type": "stat",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "hawk"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 0
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "hawk_debits_minus_credits_paise",
+     "legendFormat": "paise"
+    }
+   ]
+  },
+  {
+   "id": 2,
+   "title": "Payments posted per second",
+   "type": "timeseries",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "hawk"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 0
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "rate(hawk_payments_total{state=\"POSTED\"}[1m])",
+     "legendFormat": "posted"
+    }
+   ]
+  },
+  {
+   "id": 3,
+   "title": "On-us payment time",
+   "type": "timeseries",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "hawk"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 0
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ms"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "hawk_payment_latency_ms",
+     "legendFormat": "p{{quantile}}"
+    }
+   ]
+  },
+  {
+   "id": 4,
+   "title": "Database to Kafka lag",
+   "type": "timeseries",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "hawk"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "hawk_cdc_lag_bytes",
+     "legendFormat": "waiting"
+    }
+   ]
+  },
+  {
+   "id": 5,
+   "title": "Risk worker: messages behind",
+   "type": "timeseries",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "hawk"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "hawk_risk_lag_messages",
+     "legendFormat": "behind"
+    },
+    {
+     "refId": "B",
+     "expr": "hawk_risk_worker_up",
+     "legendFormat": "up"
+    }
+   ]
+  },
+  {
+   "id": 6,
+   "title": "Alerts and open breaks",
+   "type": "timeseries",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "hawk"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "hawk_alerts",
+     "legendFormat": "alerts"
+    },
+    {
+     "refId": "B",
+     "expr": "sum(hawk_breaks{state=\"OPEN\"})",
+     "legendFormat": "open breaks"
+    }
+   ]
+  }
+ ]
+}

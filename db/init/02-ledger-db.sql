@@ -1,0 +1,11 @@
+-- =============================================================================
+-- 02-ledger-db.sql - creates the empty "ledger" database for the Ledger Service.
+--
+-- What this file does: one empty database, kept apart from the Phase 0 test table in "hawk".
+-- Who runs it: the Postgres container, ONCE, on the very first start of an empty data volume.
+--   For a volume that already exists, run this once by hand:
+--     docker compose --env-file versions.env --profile core exec postgres psql -U hawk -c "CREATE DATABASE ledger"
+-- What fills it: Flyway (from the Ledger Service) creates all tables and the hawk_ledger login.
+-- Safe to change: the name, together with spring.datasource.url in ledger/application.yaml.
+-- =============================================================================
+CREATE DATABASE ledger;  -- Owned by the admin user "hawk", so Flyway (running as hawk) can build it.
