@@ -1,5 +1,5 @@
 # ci.yml - runs every test on GitHub after each push.
-# CAREFUL: written on Dec 23, 2026, before the project was on GitHub, so it has never run. Expect to fix something on the first push.
+# First run: Dec 24, 2026. Python and web passed. Java failed, see HAWK_LEDGER_BIND below.
 # Not here: `hawk chaos` (about an hour) and `hawk live --drill`. Run those by hand.
 name: tests
 # Run on every push and on every pull request.
@@ -23,6 +23,14 @@ jobs:
       # All Java tests. They start their own Postgres in Docker.
       - run: sh ./mvnw -B test
         working-directory: ledger
+        env:
+          # On Linux a container cannot reach a program that listens only on 127.0.0.1, so the switch
+          # could not deliver incoming payments. 0.0.0.0 = listen everywhere. Fine here: this machine
+          # is thrown away after the run. CAREFUL: do not use it on your own laptop.
+          HAWK_LEDGER_BIND: 0.0.0.0
+      # Only after a failure: show the names of the failed tests on the run's page.
+      - if: failure()
+        run: grep -hE "<<< (FAILURE|ERROR)!" ledger/target/surefire-reports/*.txt | head -10 | sed 's/^/::error::/'
 
   python:                                       # Judge, recon, lake contracts (including old-event compatibility), risk, switch.
     runs-on: ubuntu-latest
