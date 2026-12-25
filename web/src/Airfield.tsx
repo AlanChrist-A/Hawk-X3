@@ -4,7 +4,7 @@
 // The ground is SVG, the planes are drawn on a canvas on top. The board under it says the same things in words, so the canvas is hidden
 // from screen readers.
 // CHANGE ME: speeds are in SPEED, sizes in sizeOf().
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { Frame, Payment } from "./feed";
 import { useStill } from "./ui";
 
@@ -138,27 +138,38 @@ const bend = (pts: P[], r = 26) => {
   const z = pts[pts.length - 1]!;
   return `${d} L${z[0]},${z[1]}`;
 };
-// Routes that were measured already. Measuring is slow, so each is done once.
-const sampled = new Map<string, Dot[]>();
-const dots = (d: string): Dot[] => {
-  // The path as a list of points 3 px apart, each with its direction.
-  const known = sampled.get(d);
-  if (known) return known;
-  // Let the browser measure the path: an SVG path element knows its own length.
-  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  path.setAttribute("d", d);
-  const long = path.getTotalLength(),
-    list: Dot[] = [];
-  // One point every 3 pixels.
-  for (let s = 0; s <= long; s += 3) {
-    // The point, one just ahead and one just behind. Those two give the direction.
-    const p = path.getPointAtLength(s),
-      q = path.getPointAtLength(Math.min(long, s + 2)),
-      o = path.getPointAtLength(Math.max(0, s - 2));
-    list.push({ x: p.x, y: p.y, a: Math.atan2(q.y - o.y, q.x - o.x) });
+// The same route as a list of points 3 px apart, each with its direction. This is what the planes follow.
+// Plain arithmetic on purpose: asking the browser to measure every point of an SVG path is slow and made the picture stop.
+const dots = (pts: P[], r = 26): Dot[] => {
+  // First a rough line: the corners, with 12 small steps around each curve. CAREFUL: the same curve as in bend().
+  const rough: P[] = [pts[0]!];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const [a, b, c] = [pts[i - 1]!, pts[i]!, pts[i + 1]!],
+      back = Math.hypot(a[0] - b[0], a[1] - b[1]),
+      on = Math.hypot(c[0] - b[0], c[1] - b[1]),
+      k = Math.min(r, back / 2, on / 2);
+    if (k < 1) continue;
+    // Where the curve starts and ends.
+    const p: P = [b[0] + ((a[0] - b[0]) / back) * k, b[1] + ((a[1] - b[1]) / back) * k],
+      q: P = [b[0] + ((c[0] - b[0]) / on) * k, b[1] + ((c[1] - b[1]) / on) * k];
+    for (let n = 0; n <= 12; n++) {
+      const t = n / 12,
+        u = 1 - t;
+      rough.push([u * u * p[0] + 2 * u * t * b[0] + t * t * q[0], u * u * p[1] + 2 * u * t * b[1] + t * t * q[1]]);
+    }
   }
-  // Remember it, but not without a limit.
-  if (sampled.size < 400) sampled.set(d, list);
+  rough.push(pts[pts.length - 1]!);
+  // Then walk along that line and put down a point every 3 px. left = how far it is to the next point.
+  const list: Dot[] = [];
+  let left = 0;
+  for (let i = 1; i < rough.length; i++) {
+    const [a, b] = [rough[i - 1]!, rough[i]!],
+      long = Math.hypot(b[0] - a[0], b[1] - a[1]),
+      dir = Math.atan2(b[1] - a[1], b[0] - a[0]);
+    for (; left <= long; left += 3)
+      if (long) list.push({ x: a[0] + ((b[0] - a[0]) / long) * left, y: a[1] + ((b[1] - a[1]) / long) * left, a: dir });
+    left -= long;
+  }
   return list;
 };
 
@@ -192,6 +203,9 @@ interface Ticket {
   life: number;
 }
 
+// CHANGE ME: milliseconds before the airfield appears. The small plane at the top needs this time to reach its sign, and the
+// large drawing would disturb it. The empty grass keeps the place free, so nothing on the page jumps.
+const PATIENCE = 1050;
 const SPEED = { ground: 100, air: 200, hold: 72 }; // Pixels per second. CHANGE ME: bigger = faster planes.
 // Bigger payments get bigger planes. log10: a payment 10 times larger is only a bit larger on screen.
 const sizeOf = (paise: number) => Math.min(1.45, 0.72 + Math.log10(Math.max(paise / 100, 10)) * 0.13);
@@ -201,6 +215,44 @@ const INK = "#15181c",
 // The plane for the canvas. Its nose points to the right.
 const SHAPE =
   "M17 0 C17 -2 14 -3 10 -3 L4 -3 L-4 -15 L-8 -15 L-4 -3 L-11 -3 L-14 -7 L-17 -7 L-15 0 L-17 7 L-14 7 L-11 3 L-4 3 L-8 15 L-4 15 L4 3 L10 3 C14 3 17 2 17 0 Z";
+
+// Each kind of plane is drawn once, on a small canvas of its own, and then only copied. Copying a small picture is much
+// cheaper than drawing the outline again for every plane, 60 times a second.
+// HALF = half the size of that picture in map units; SHARP = how many pixels one unit gets, so large planes stay sharp.
+const HALF = 20,
+  SHARP = 4;
+const pictures = new Map<string, HTMLCanvasElement>();
+// body = the colour of the plane, tail = the colour of its tail. No tail = only the dark shape, for the shadow.
+function picture(body: string, tail?: string) {
+  const known = pictures.get(body + tail);
+  if (known) return known;
+  const c = document.createElement("canvas");
+  c.width = c.height = HALF * 2 * SHARP;
+  const g = c.getContext("2d")!,
+    shape = new Path2D(SHAPE);
+  // The middle of the picture is the middle of the plane.
+  g.setTransform(SHARP, 0, 0, SHARP, HALF * SHARP, HALF * SHARP);
+  g.fillStyle = body;
+  g.fill(shape);
+  if (tail) {
+    g.strokeStyle = INK;
+    g.lineWidth = 1.5;
+    g.lineJoin = "round";
+    g.stroke(shape);
+    // The tail in the colour of its kind.
+    g.fillStyle = tail;
+    g.beginPath();
+    g.moveTo(-9, 0);
+    g.lineTo(-15, -6);
+    g.lineTo(-13, 0);
+    g.lineTo(-15, 6);
+    g.closePath();
+    g.fill();
+    g.stroke();
+  }
+  pictures.set(body + tail, c);
+  return c;
+}
 
 export function Airfield({
   frame,
@@ -218,6 +270,12 @@ export function Airfield({
   // Phones get the tall map.
   const [tall, setTall] = useState(() => innerWidth < 760);
   const still = useStill();
+  // false = only the grass is there yet.
+  const [up, setUp] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setUp(true), PATIENCE);
+    return () => clearTimeout(timer);
+  }, []);
   const field = tall ? TALL : WIDE;
   // Everything that moves lives in this ref. React must not redraw the page 60 times a second.
   const world = useRef({
@@ -323,11 +381,11 @@ export function Airfield({
   }, [frame, open, waiting]);
 
   // ---- 60 times a second: move and draw.
-  // This runs once. The loop then keeps itself going.
+  // This runs once, as soon as the canvas is there. The loop then keeps itself going.
   useEffect(() => {
+    if (!up) return;
     const el = canvas.current!,
-      g = el.getContext("2d")!,
-      shape = new Path2D(SHAPE);
+      g = el.getContext("2d")!;
     let raf = 0,
       last = performance.now(),
       visible = true;
@@ -374,52 +432,37 @@ export function Airfield({
           k = a.size * (1 + a.high * 0.28),
           mine = a.id && a.id === selected;
         if (a.alpha <= 0.02) continue;
+        // Copy one picture to a place, turned and scaled.
+        const stamp = (p: HTMLCanvasElement, x: number, y: number) => {
+          g.save();
+          g.translate(x, y);
+          g.rotate(a.a);
+          g.scale(k, k);
+          g.drawImage(p, -HALF, -HALF, HALF * 2, HALF * 2);
+          g.restore();
+        };
+        // Shadow: further away = higher.
         g.globalAlpha = a.alpha * 0.2;
-        g.fillStyle = INK;
-        g.save();
-        g.translate(a.x + 3 + a.high * 16, a.y + 4 + a.high * 24);
-        g.rotate(a.a);
-        g.scale(k, k);
-        g.fill(shape);
-        g.restore(); // Shadow: further away = higher.
+        stamp(picture(INK), a.x + 3 + a.high * 16, a.y + 4 + a.high * 24);
         g.globalAlpha = a.alpha;
-        g.save();
-        g.translate(a.x, a.y);
         // The chosen payment gets a yellow circle, so you can find it.
         if (mine) {
           g.strokeStyle = INK;
           g.fillStyle = "#ffc61a";
           g.lineWidth = 2.5;
           g.beginPath();
-          g.arc(0, 0, 25 * k, 0, 7);
+          g.arc(a.x, a.y, 25 * k, 0, 7);
           g.fill();
           g.stroke();
         }
-        g.rotate(a.a);
-        g.scale(k, k);
         // Red = stopped at security, yellow = bringing the money back.
-        g.fillStyle =
+        const body =
           known?.state === "FAILED" && a.leg === "security"
             ? "#e5322d"
             : known?.state === "REVERSED" && a.leg === "back"
               ? "#ffc61a"
               : "#fff";
-        g.strokeStyle = INK;
-        g.lineWidth = 1.7 / k;
-        g.lineJoin = "round";
-        g.fill(shape);
-        g.stroke(shape);
-        // The tail in the colour of its kind.
-        g.fillStyle = TAIL[a.p?.type ?? "ON_US"];
-        g.beginPath();
-        g.moveTo(-9, 0);
-        g.lineTo(-15, -6);
-        g.lineTo(-13, 0);
-        g.lineTo(-15, 6);
-        g.closePath();
-        g.fill();
-        g.stroke();
-        g.restore();
+        stamp(picture(body, TAIL[a.p?.type ?? "ON_US"]), a.x, a.y);
       }
       // The refused copies: small white cards with a red line through them.
       for (const c of w.tickets) {
@@ -450,7 +493,7 @@ export function Airfield({
       cancelAnimationFrame(raf);
       eye.disconnect();
     };
-  }, []);
+  }, [up]);
 
   // A click on the canvas. The canvas does not know what a plane is, so we look for the nearest one.
   const click = (e: React.MouseEvent) => {
@@ -469,16 +512,20 @@ export function Airfield({
   return (
     <div className={tall ? "airfield tall" : "airfield"} ref={box}>
       {/* The ground (SVG) is below, the planes (canvas) are on top. */}
-      <Ground
-        field={field}
-        tall={tall}
-        open={open}
-        waiting={waiting}
-        holding={holding}
-        worker={frame.worker.alive}
-        stopped={frame.alerts.filter((a) => a.blocked).length}
-      />
-      <canvas ref={canvas} aria-hidden="true" onClick={click} />
+      {up && (
+        <>
+          <Ground
+            field={field}
+            tall={tall}
+            open={open}
+            waiting={waiting}
+            holding={holding}
+            worker={frame.worker.alive}
+            stopped={frame.alerts.filter((a) => a.blocked).length}
+          />
+          <canvas ref={canvas} aria-hidden="true" onClick={click} />
+        </>
+      )}
     </div>
   );
 }
@@ -491,7 +538,7 @@ function make(f: Field, p: Payment | null, turn: number): Plane {
   // Gates take turns. Money from outside comes down from the sky instead.
   const gate = turn % f.gates,
     down = p && !p.src,
-    line = dots(bend(down ? f.down : f.out(gate)));
+    line = dots(down ? f.down : f.out(gate));
   return {
     id: p?.id ?? null,
     p,
@@ -530,7 +577,7 @@ function step(w: World, f: Field, dt: number, still: boolean) {
     a.leg = leg;
     a.s = 0;
     a.rest = 0;
-    a.line = "a" in pts[0]! ? (pts as Dot[]) : dots(bend(pts as P[]));
+    a.line = "a" in pts[0]! ? (pts as Dot[]) : dots(pts as P[]);
   };
   // From wherever the plane is now, one smooth curve to a new place. It keeps its direction, so it never jumps or snaps round.
   const curve = (a: Plane, to: P, heading: number): Dot[] => {
@@ -644,7 +691,7 @@ function step(w: World, f: Field, dt: number, still: boolean) {
       else if (now.type === "OUTWARD") go(a, "up", f.up);
       else if (now.dst && /shop/i.test(names.get(now.dst) ?? "")) go(a, "shop", f.shop(a.slot));
       else go(a, "home", f.home((a.gate + 2) % f.gates));
-    // End of the runway: go straight on, or into the holding pattern.
+      // End of the runway: go straight on, or into the holding pattern.
     } else if (a.leg === "up") {
       if (now?.state === "POSTED") go(a, "exit", curve(a, f.exit, 0));
       else {
@@ -674,187 +721,195 @@ function step(w: World, f: Field, dt: number, still: boolean) {
 export const names = new Map<string, string>(); // Filled by App: account id -> name.
 
 // The ground: grass, roads, runway, halls, ledger, barrier and signs.
-function Ground({
-  field: f,
-  tall,
-  open,
-  waiting,
-  holding,
-  worker,
-  stopped,
-}: {
-  field: Field;
-  tall: boolean;
-  open: boolean;
-  waiting: number;
-  holding: number;
-  worker: boolean;
-  stopped: number;
-}) {
-  const [lx, ly] = f.ledger;
-  // All roads. useMemo: worked out again only when the map changes.
-  const roads = useMemo(
-    () => [
-      ...Array.from({ length: f.gates }, (_, g) => bend(f.out(g))),
-      ...Array.from({ length: f.gates }, (_, g) => bend(f.home(g))),
-      ...[0, 1, 2].map((g) => bend(f.shop(g))),
-      bend(f.security(2)),
-      bend(f.up),
-      bend(f.down),
-    ],
-    [f],
-  );
-  const runway = tall ? { x: 226, y: 48, w: 200, h: 72 } : { x: 560, y: 28, w: 660, h: 72 };
-  // A small helper for text on the map.
-  const T = (p: {
-    x: number;
-    y: number;
-    children: React.ReactNode;
-    big?: boolean;
-    soft?: boolean;
-    anchor?: "start" | "middle" | "end";
-  }) => (
-    <text x={p.x} y={p.y} textAnchor={p.anchor ?? "middle"} className={`${p.big ? "big" : ""} ${p.soft ? "soft" : ""}`}>
-      {p.children}
-    </text>
-  );
-  return (
-    <svg
-      viewBox={`0 0 ${f.W} ${f.H}`}
-      role="img"
-      // The whole picture in one sentence, for screen readers.
-      aria-label={`Airfield. Ledger ${open ? "open" : `closed, ${waiting} payments waiting`}. ${holding} payments in the holding pattern. Security desk ${worker ? "open" : "closed"}, ${stopped} accounts stopped.`}
-    >
-      <rect width={f.W} height={f.H} fill="var(--grass)" />
-      <g className="mown">
-        {Array.from({ length: Math.ceil(f.W / 80) }, (_, i) => (
-          <rect key={i} x={i * 80} width={40} height={f.H} />
-        ))}
-      </g>
-      <g fill="none" strokeLinecap="round" strokeLinejoin="round">
-        {/* Each road is drawn three times: a dark edge, the grey surface, the yellow line. */}
-        {roads.map((d) => (
-          <path key={d} d={d} stroke="var(--tar-edge)" strokeWidth={36} />
-        ))}
-        {roads.map((d) => (
-          <path key={d} d={d} stroke="var(--tar)" strokeWidth={31} />
-        ))}
-        {roads.map((d) => (
-          <path key={d} d={d} stroke="var(--sign)" strokeWidth={1.8} strokeDasharray="9 9" />
-        ))}
-      </g>
-      {/* The runway with its markings. */}
-      <g>
-        <rect x={runway.x} y={runway.y} width={runway.w} height={runway.h} rx={5} fill="var(--runway)" />
-        {Array.from({ length: Math.floor(runway.w / 46) }, (_, i) => (
-          <rect
-            key={i}
-            x={runway.x + 48 + i * 46}
-            y={runway.y + runway.h / 2 - 1.5}
-            width={24}
-            height={3}
-            fill="#fff"
-          />
-        ))}
-        {[0, 1, 2, 3, 4, 5].map((i) => (
-          <rect key={i} x={runway.x + 10} y={runway.y + 9 + i * 10} width={24} height={4} fill="#fff" />
-        ))}
-      </g>
-      {/* The holding pattern. It lights up when a payment waits there. */}
-      <ellipse
-        className={holding ? "holding on" : "holding"}
-        cx={f.hold.x}
-        cy={f.hold.y}
-        rx={f.hold.rx}
-        ry={f.hold.ry}
-      />
-      {/* The labels stand in other places on a phone. */}
-      {tall ? (
-        <>
-          <T x={f.hold.x} y={f.hold.y - 2} big>
-            {holding}
-          </T>
-          <T x={f.hold.x} y={f.hold.y + 18}>
-            holding
-          </T>
-          <T x={300} y={32}>
-            Runway to other banks
-          </T>
-          <Hall x={14} y={196} w={118} h={62} />
-          <T x={73} y={233} big>
-            Shops
-          </T>
-          <Hall x={0} y={562} w={400} h={60} />
-          <T x={200} y={597} big>
-            Customers
-          </T>
-          <rect x={14} y={374} width={116} height={62} rx={6} className="stand" />
-          <T x={72} y={366}>
-            Security: {stopped}
-          </T>
-        </>
-      ) : (
-        <>
-          <T x={f.hold.x} y={f.hold.y + 1} big>
-            {holding}
-          </T>
-          <T x={f.hold.x} y={f.hold.y + 21}>
-            in holding pattern
-          </T>
-          <T x={890} y={21}>
-            Runway to and from other banks
-          </T>
-          <Hall x={0} y={62} w={126} h={306} />
-          <g transform="translate(66 215) rotate(-90)">
-            <T x={0} y={8} big>
+// memo: it is drawn again only when one of its numbers changes, not with every frame.
+const Ground = memo(
+  ({
+    field: f,
+    tall,
+    open,
+    waiting,
+    holding,
+    worker,
+    stopped,
+  }: {
+    field: Field;
+    tall: boolean;
+    open: boolean;
+    waiting: number;
+    holding: number;
+    worker: boolean;
+    stopped: number;
+  }) => {
+    const [lx, ly] = f.ledger;
+    // All roads. useMemo: worked out again only when the map changes.
+    const roads = useMemo(
+      () => [
+        ...Array.from({ length: f.gates }, (_, g) => bend(f.out(g))),
+        ...Array.from({ length: f.gates }, (_, g) => bend(f.home(g))),
+        ...[0, 1, 2].map((g) => bend(f.shop(g))),
+        bend(f.security(2)),
+        bend(f.up),
+        bend(f.down),
+      ],
+      [f],
+    );
+    const runway = tall ? { x: 226, y: 48, w: 200, h: 72 } : { x: 560, y: 28, w: 660, h: 72 };
+    // A small helper for text on the map.
+    const T = (p: {
+      x: number;
+      y: number;
+      children: React.ReactNode;
+      big?: boolean;
+      soft?: boolean;
+      anchor?: "start" | "middle" | "end";
+    }) => (
+      <text
+        x={p.x}
+        y={p.y}
+        textAnchor={p.anchor ?? "middle"}
+        className={`${p.big ? "big" : ""} ${p.soft ? "soft" : ""}`}
+      >
+        {p.children}
+      </text>
+    );
+    return (
+      <svg
+        viewBox={`0 0 ${f.W} ${f.H}`}
+        role="img"
+        // The whole picture in one sentence, for screen readers.
+        aria-label={`Airfield. Ledger ${open ? "open" : `closed, ${waiting} payments waiting`}. ${holding} payments in the holding pattern. Security desk ${worker ? "open" : "closed"}, ${stopped} accounts stopped.`}
+      >
+        <rect width={f.W} height={f.H} fill="var(--grass)" />
+        <g className="mown">
+          {Array.from({ length: Math.ceil(f.W / 80) }, (_, i) => (
+            <rect key={i} x={i * 80} width={40} height={f.H} />
+          ))}
+        </g>
+        <g fill="none" strokeLinecap="round" strokeLinejoin="round">
+          {/* Each road is drawn three times: a dark edge, the grey surface, the yellow line. */}
+          {roads.map((d) => (
+            <path key={d} d={d} stroke="var(--tar-edge)" strokeWidth={36} />
+          ))}
+          {roads.map((d) => (
+            <path key={d} d={d} stroke="var(--tar)" strokeWidth={31} />
+          ))}
+          {roads.map((d) => (
+            <path key={d} d={d} stroke="var(--sign)" strokeWidth={1.8} strokeDasharray="9 9" />
+          ))}
+        </g>
+        {/* The runway with its markings. */}
+        <g>
+          <rect x={runway.x} y={runway.y} width={runway.w} height={runway.h} rx={5} fill="var(--runway)" />
+          {Array.from({ length: Math.floor(runway.w / 46) }, (_, i) => (
+            <rect
+              key={i}
+              x={runway.x + 48 + i * 46}
+              y={runway.y + runway.h / 2 - 1.5}
+              width={24}
+              height={3}
+              fill="#fff"
+            />
+          ))}
+          {[0, 1, 2, 3, 4, 5].map((i) => (
+            <rect key={i} x={runway.x + 10} y={runway.y + 9 + i * 10} width={24} height={4} fill="#fff" />
+          ))}
+        </g>
+        {/* The holding pattern. It lights up when a payment waits there. */}
+        <ellipse
+          className={holding ? "holding on" : "holding"}
+          cx={f.hold.x}
+          cy={f.hold.y}
+          rx={f.hold.rx}
+          ry={f.hold.ry}
+        />
+        {/* The labels stand in other places on a phone. */}
+        {tall ? (
+          <>
+            <T x={f.hold.x} y={f.hold.y - 2} big>
+              {holding}
+            </T>
+            <T x={f.hold.x} y={f.hold.y + 18}>
+              holding
+            </T>
+            <T x={300} y={32}>
+              Runway to other banks
+            </T>
+            <Hall x={14} y={196} w={118} h={62} />
+            <T x={73} y={233} big>
+              Shops
+            </T>
+            <Hall x={0} y={562} w={400} h={60} />
+            <T x={200} y={597} big>
               Customers
             </T>
+            <rect x={14} y={374} width={116} height={62} rx={6} className="stand" />
+            <T x={72} y={366}>
+              Security: {stopped}
+            </T>
+          </>
+        ) : (
+          <>
+            <T x={f.hold.x} y={f.hold.y + 1} big>
+              {holding}
+            </T>
+            <T x={f.hold.x} y={f.hold.y + 21}>
+              in holding pattern
+            </T>
+            <T x={890} y={21}>
+              Runway to and from other banks
+            </T>
+            <Hall x={0} y={62} w={126} h={306} />
+            <g transform="translate(66 215) rotate(-90)">
+              <T x={0} y={8} big>
+                Customers
+              </T>
+            </g>
+            <Hall x={1064} y={282} w={140} h={140} />
+            <T x={1133} y={359} big>
+              Shops
+            </T>
+            <rect x={700} y={178} width={146} height={74} rx={6} className="stand" />
+            <T x={773} y={169}>
+              Security stand
+            </T>
+            <T x={773} y={273}>
+              {worker ? `${stopped} account${stopped === 1 ? "" : "s"} stopped` : "desk closed"}
+            </T>
+          </>
+        )}
+        {/* The ledger. Its roof is green when open and red when closed. */}
+        <g className={open ? "ledger" : "ledger shut"}>
+          <rect x={lx - 58} y={ly - 52} width={116} height={104} rx={8} />
+          <rect x={lx - 58} y={ly - 52} width={116} height={24} rx={8} className="roof" />
+          <T x={lx} y={ly + 4} big>
+            Ledger
+          </T>
+          <T x={lx} y={ly + 24}>
+            {open ? "open" : "closed"}
+          </T>
+        </g>
+        {/* The barrier in front of it. */}
+        <g transform={tall ? `translate(${lx - 20} ${ly + 62})` : `translate(${lx - 66} ${ly + 22})`}>
+          <g className={open ? "barrier" : "barrier down"}>
+            <rect x={-3} y={-46} width={6} height={48} rx={3} />
+            <rect x={-3} y={-36} width={6} height={9} fill="#fff" />
+            <rect x={-3} y={-18} width={6} height={9} fill="#fff" />
           </g>
-          <Hall x={1064} y={282} w={140} h={140} />
-          <T x={1133} y={359} big>
-            Shops
-          </T>
-          <rect x={700} y={178} width={146} height={74} rx={6} className="stand" />
-          <T x={773} y={169}>
-            Security stand
-          </T>
-          <T x={773} y={273}>
-            {worker ? `${stopped} account${stopped === 1 ? "" : "s"} stopped` : "desk closed"}
-          </T>
-        </>
-      )}
-      {/* The ledger. Its roof is green when open and red when closed. */}
-      <g className={open ? "ledger" : "ledger shut"}>
-        <rect x={lx - 58} y={ly - 52} width={116} height={104} rx={8} />
-        <rect x={lx - 58} y={ly - 52} width={116} height={24} rx={8} className="roof" />
-        <T x={lx} y={ly + 4} big>
-          Ledger
-        </T>
-        <T x={lx} y={ly + 24}>
-          {open ? "open" : "closed"}
-        </T>
-      </g>
-      {/* The barrier in front of it. */}
-      <g transform={tall ? `translate(${lx - 20} ${ly + 62})` : `translate(${lx - 66} ${ly + 22})`}>
-        <g className={open ? "barrier" : "barrier down"}>
-          <rect x={-3} y={-46} width={6} height={48} rx={3} />
-          <rect x={-3} y={-36} width={6} height={9} fill="#fff" />
-          <rect x={-3} y={-18} width={6} height={9} fill="#fff" />
+          <circle r={6} fill="var(--ink)" />
         </g>
-        <circle r={6} fill="var(--ink)" />
-      </g>
-      {/* How many payments wait outside, only while it is closed. */}
-      {!open && (
-        <g className="notice" transform={tall ? "translate(292 420)" : `translate(${lx - 142} ${ly - 74})`}>
-          <rect x={-88} y={-21} width={176} height={40} rx={6} />
-          <T x={0} y={5} big>
-            {waiting ? `${waiting} waiting` : "Clients retrying"}
-          </T>
-        </g>
-      )}
-    </svg>
-  );
-}
+        {/* How many payments wait outside, only while it is closed. */}
+        {!open && (
+          <g className="notice" transform={tall ? "translate(292 420)" : `translate(${lx - 142} ${ly - 74})`}>
+            <rect x={-88} y={-21} width={176} height={40} rx={6} />
+            <T x={0} y={5} big>
+              {waiting ? `${waiting} waiting` : "Clients retrying"}
+            </T>
+          </g>
+        )}
+      </svg>
+    );
+  },
+);
 
 // A building: an outer wall and a thinner inner line.
 const Hall = ({ x, y, w, h }: { x: number; y: number; w: number; h: number }) => (

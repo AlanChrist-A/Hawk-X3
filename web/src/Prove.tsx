@@ -162,7 +162,7 @@ export function Prove({
           </table>
         ) : (
           <p>
-            None found. To plant some, choose <a href="#break">Mistakes in the day's file</a>.
+            None found. To plant some, choose <a href="#break">Spoil the day's file</a> on Break.
           </p>
         )}
       </section>

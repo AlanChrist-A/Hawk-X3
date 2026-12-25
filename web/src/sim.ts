@@ -449,7 +449,9 @@ export class SimBank {
         }
       // The end-of-day file, with the visitor's mistakes in it.
       } else if (s.do === "settle") {
-        at(t, () => {
+        // CHANGE ME: 8 = seconds before the file arrives. The bank needs some payments to other banks first: a file with
+        // only one line cannot hold four mistakes.
+        at(t + 8, () => {
           // The slider's name -> the official name of the mistake.
           const kinds = [
             ["drop", "MISSING_IN_SETTLEMENT"],
