@@ -73,7 +73,8 @@ test("settlement finds exactly the planted mistakes", () => {
   go(b, 30);
   settle(b);
   b.run({ rate: 0.5, steps: [{ do: "settle", drop: 2, amount: 3, duplicate: 1, unknown: 2 }] });
-  go(b, 2);
+  // The file arrives after 8 seconds.
+  go(b, 10);
   // Damage the books by one single paisa, on purpose.
   assert.deepEqual(Object.fromEntries(b.breaks.map((x) => [x.type, x.n])), {
     AMOUNT_MISMATCH: 3,

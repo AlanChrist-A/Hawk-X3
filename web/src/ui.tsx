@@ -133,21 +133,22 @@ export const Status = ({ state }: { state: State }) => (
   </span>
 );
 
-/** Letters that flip like an airport board. A letter flips only when it is new or changed; screen readers get the plain text. */
+/**
+ * A word that flips like on an airport board when it changes. key = the word: a new word is a new element, so it flips.
+ * CAREFUL: do not flip each letter by itself. The board has about 300 letters, and that many moving parts at once made laptops stutter.
+ */
 export const Flap = ({ text }: { text: string }) => (
   <span className="flap">
-    <span className="sr">{text}</span>
-    <span aria-hidden="true">
-      {/* [...text] splits into letters. key = position + letter, so React makes a new element (and it flips) only when that letter changed. */}
-      {[...text].map((c, i) => (
-        // Each letter starts 18 ms after the one before it.
-        <i key={i + c} style={{ animationDelay: `${Math.min(i, 14) * 18}ms` }}>
-          {c === " " ? "\u00a0" : c}
-        </i>
-      ))}
-    </span>
+    <span key={text}>{text}</span>
   </span>
 );
+
+/** Scrolls softly to something on the page, or jumps there when the visitor wants less motion. "nearest" does nothing when it is already on the screen. */
+export const glide = (selector: string, block: ScrollLogicalPosition = "start") =>
+  document.querySelector(selector)?.scrollIntoView({
+    behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+    block,
+  });
 
 /** True when the visitor's computer asks for less motion. */
 // useState with a function: matchMedia is asked only once.

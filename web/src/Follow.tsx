@@ -89,7 +89,7 @@ function stops(f: Frame, p: Payment, t: Trace | null): Stop[] {
         plain: `${because(p) ?? ""} ${s.means}`.trim(),
         engineer: `State ${p.state}${t?.states.at(-1)?.reason ? `, reason: ${t.states.at(-1)!.reason}` : ""}.${rest.length ? " The first two lines stay. Two opposite lines undo them." : ""}`,
       });
-  // Inside this bank, or money coming in: finished at once.
+    // Inside this bank, or money coming in: finished at once.
   } else
     list.push({
       icon: s.icon,
@@ -111,7 +111,10 @@ export function Follow({
   act,
   onSelect,
   earn,
+  moving,
 }: {
+  // false = the visitor pressed pause at the top.
+  moving: boolean;
   earn: (id: string) => void;
   frame: Frame;
   payment: Payment | null;
@@ -150,7 +153,7 @@ export function Follow({
     last = list.length - 1;
   // The automatic walk through the stops.
   useEffect(() => {
-    if (!playing || still) return;
+    if (!playing || still || !moving) return;
     // At the last stop. If the payment is still pending, wait there for the result.
     if (step >= last) {
       if (state !== "PENDING") setPlaying(false);
@@ -158,7 +161,7 @@ export function Follow({
     }
     const timer = setTimeout(() => setStep(step + 1), 2600); // CHANGE ME: how long each step stays.
     return () => clearTimeout(timer);
-  }, [playing, step, last, still, state]);
+  }, [playing, step, last, still, state, moving]);
   // The stamp for following a payment to its end.
   useEffect(() => {
     if (last > 0 && step >= last && state !== "PENDING") earn("follow");

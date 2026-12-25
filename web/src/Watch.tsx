@@ -1,6 +1,6 @@
 // Watch.tsx - the departures board and the boarding pass.
 // Readable first: big rows, and the board changes only every few seconds and never while somebody points at it.
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Actions, Frame, Payment, Trace } from "./feed";
 import { Flap, Icon, STATUS, Status, because, clock, code, exact, flight, rupees, useStill, who, words } from "./ui";
 
@@ -153,8 +153,8 @@ export function Board({
   );
 }
 
-/** A 2D code made from the payment's own id: the same payment always has the same code. */
-function Barcode({ id }: { id: string }) {
+/** A 2D code made from the payment's own id: the same payment always has the same code. memo: worked out once per payment, not with every frame. */
+const Barcode = memo(({ id }: { id: string }) => {
   // A small hash (FNV-1a): it turns the id into numbers that look random but are always the same for this id.
   let h = 2166136261;
   const next = (i: number) => (h = Math.imul(h ^ id.charCodeAt(i % id.length) ^ i, 16777619) >>> 0) >>> 7;
@@ -177,7 +177,7 @@ function Barcode({ id }: { id: string }) {
       <path d={guard.join("") + cells.join("")} />
     </svg>
   );
-}
+});
 
 // The bank's own accounts, in words.
 const SYSTEM: Record<string, string> = {

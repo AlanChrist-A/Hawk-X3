@@ -417,6 +417,8 @@ nav a[aria-current] {
   pointer-events: none;
   /* Which changes are animated, how long, and with which movement. */
   transition: transform 1.1s cubic-bezier(0.45, 0.05, 0.2, 1);
+  /* CAREFUL: gives the plane its own layer on the graphics chip, so it keeps moving while the next page is being built. */
+  will-change: transform;
 }
 .taxi .icon {
   display: block;
@@ -492,6 +494,8 @@ nav a[aria-current] {
 /* ---- The airfield. */
 .airfield {
   position: relative;
+  /* The shape of the map (W and H in Airfield.tsx). It keeps the place free until the picture is there. */
+  aspect-ratio: 1200 / 430;
   background: var(--grass);
   overflow: hidden;
 }
@@ -504,6 +508,10 @@ nav a[aria-current] {
 .airfield svg:first-child {
   /* Never higher than this. */
   max-height: none;
+}
+.airfield svg,
+.airfield canvas {
+  animation: fade 0.4s ease-out;
 }
 .airfield canvas {
   position: absolute;
@@ -534,6 +542,10 @@ nav a[aria-current] {
   font-size: 22px;
   font-weight: 700;
   letter-spacing: -0.03em;
+}
+/* The map for phones is higher than it is wide. */
+.airfield.tall {
+  aspect-ratio: 400 / 610;
 }
 .airfield.tall text {
   font-size: 14px;
@@ -669,8 +681,6 @@ nav a[aria-current] {
 }
 
 main {
-  /* The part of the page that slides when you change the place. */
-  view-transition-name: page;
   outline: 0;
 }
 .content {
@@ -848,15 +858,14 @@ th.num {
   display: inline-block;
   perspective: 300px;
 }
-/* One letter of it. */
-.flap i {
+/* The word on it. */
+.flap > span {
   display: inline-block;
-  /* normal = not slanted. */
-  font-style: normal;
-  transform-origin: 50% 50%;
+  /* A word never breaks into two lines. */
+  white-space: nowrap;
   animation: flap 0.34s ease-out backwards;
 }
-/* A letter tips down like on an old airport board. */
+/* A word tips down like on an old airport board. */
 @keyframes flap {
   from {
     transform: rotateX(-92deg);
@@ -1920,58 +1929,6 @@ footer p {
   max-width: 75ch;
 }
 
-/* ---- Moving between places: the page slides the way you go, while the plane taxis along the runway. */
-::view-transition-old(root) {
-  display: none;
-}
-::view-transition-new(root) {
-  animation: none;
-}
-::view-transition-group(page) {
-  /* How long the animation lasts. */
-  animation-duration: 0.01s;
-}
-::view-transition-old(page) {
-  animation: leave 0.18s ease-in both;
-}
-::view-transition-new(page) {
-  animation: enter 0.5s var(--out) both;
-}
-/* The old page leaves. */
-@keyframes leave {
-  to {
-    opacity: 0;
-    transform: translateX(-60px);
-  }
-}
-/* The new page arrives. */
-@keyframes enter {
-  from {
-    opacity: 0;
-    transform: translateX(90px);
-  }
-}
-[data-way="back"]::view-transition-old(page) {
-  animation-name: leave-back;
-}
-[data-way="back"]::view-transition-new(page) {
-  animation-name: enter-back;
-}
-/* The same in the other direction. */
-@keyframes leave-back {
-  to {
-    opacity: 0;
-    transform: translateX(60px);
-  }
-}
-/* The same in the other direction. */
-@keyframes enter-back {
-  from {
-    opacity: 0;
-    transform: translateX(-90px);
-  }
-}
-
 /* ---- The scroll story. The picture stays, the words pass over it. */
 .story {
   display: grid;
@@ -2108,8 +2065,12 @@ footer p {
   background: var(--paper);
   padding: 28px;
 }
-.break + .passport {
-  margin-top: 56px;
+/* On Break the airfield stands between two pieces of text, so those need less empty space around them. */
+.break > .content {
+  padding-block: 8px 36px;
+}
+.break > .content:last-child {
+  padding-block: 36px 0;
 }
 .passport header {
   display: flex;
@@ -2730,7 +2691,7 @@ footer p {
   /* paused = freeze all movement. */
   animation-play-state: paused !important;
 }
-.paused .flap i,
+.paused .flap > span,
 .paused .passport a,
 .paused nav a,
 .paused .words article,
@@ -2757,7 +2718,7 @@ footer p {
     animation: none !important;
     transition-property: opacity, background-color, color !important;
   }
-  .flap i,
+  .flap > span,
   .paper,
   .scene,
   .stamp,

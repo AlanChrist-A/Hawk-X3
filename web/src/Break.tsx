@@ -1,7 +1,7 @@
 // Break.tsx - the visitor builds a simulation: what goes wrong, how badly, how busy the bank is. Then it runs.
-import { useRef, useState } from "react";
+import { useState } from "react";
 import type { Actions, Frame, Step } from "./feed";
-import { Icon, Rolling, Slider, clock, rupees, type IconName } from "./ui";
+import { Icon, Rolling, Slider, clock, rupees, type IconName, glide } from "./ui";
 
 // All the names a step can have.
 type Kind = Step["do"];
@@ -101,6 +101,13 @@ const MISSIONS: { name: string; ask: string; icon: IconName; rate: number; kinds
     icon: "signal",
     rate: 3,
     kinds: ["bad-network"],
+  },
+  {
+    name: "Spoil the day's file",
+    ask: "Will the bank notice mistakes in the list from the network?",
+    icon: "file",
+    rate: 3,
+    kinds: ["settle"],
   },
   {
     name: "Everything at once",
@@ -332,7 +339,10 @@ export function Break({
   readOnly,
   run: before,
   setRun,
+  children,
 }: {
+  // The airfield. It stands between the buttons and the result: choose, watch, read.
+  children: React.ReactNode;
   frame: Frame;
   act: Actions;
   real: boolean;
@@ -348,7 +358,6 @@ export function Break({
   const [rate, setRate] = useState(3);
   // A message from the bank when it refuses.
   const [problem, setProblem] = useState<string | null>(null);
-  const top = useRef<HTMLDivElement>(null);
   // Switch one trouble on or off. delete() tells us if it was there.
   const flip = (k: Kind) =>
     setOn((o) => {
@@ -378,12 +387,7 @@ export function Break({
     if (!why) {
       setRun(next);
       // Show the planes: that is where it happens.
-      document
-        .querySelector(".airfield")
-        ?.scrollIntoView({
-          behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-          block: "start",
-        });
+      glide(".airfield");
     }
   };
   // How many since the start. max: never show a negative number.
@@ -395,199 +399,208 @@ export function Break({
   const lost = frame.books.debits - frame.books.credits;
 
   return (
-    <div className="break" ref={top}>
-      {/* The result, as soon as something was started. */}
-      {before && (
-        <section className="result" aria-live="polite">
-          <h2>{done ? (lost ? "The books do not match" : "The bank survived") : "Watch the planes"}</h2>
-          <dl>
-            <div className={lost ? "lost bad" : "lost"}>
-              <dt>Money lost</dt>
-              <dd>{rupees(Math.abs(lost))}</dd>
-            </div>
-            {(
-              [
-                ["Arrived", since("POSTED")],
-                ["Holding now", count("PENDING")],
-                ["Returned", since("REVERSED")],
-                ["Stopped", since("FAILED")],
-              ] as const
-            ).map(([label, v]) => (
-              <div key={label}>
-                <dt>{label}</dt>
-                <dd>
-                  <Rolling value={v} show={(x) => Math.round(x)} />
-                </dd>
-              </div>
+    <div className="break">
+      <div className="content">
+        {/* The big buttons: one click, one disaster. */}
+        <section className="missions" id="missions">
+          <h2>{before ? "Try another one" : "Pick a disaster"}</h2>
+          {readOnly && (
+            <p className="problem">This is a recording. Switch to the browser model at the top to break something.</p>
+          )}
+          <ul>
+            {MISSIONS.map((m) => (
+              <li key={m.name}>
+                <button disabled={busy} onClick={() => launch(m.kinds, m.rate)}>
+                  <Icon name={m.icon} size={34} />
+                  <b>{m.name}</b>
+                  <span>{m.ask}</span>
+                  <i>
+                    {frame.running ? "Wait" : "Start"}
+                    <Icon name="next" />
+                  </i>
+                </button>
+              </li>
             ))}
-          </dl>
-          {/* On the left what happened, on the right what it means. */}
-          <div className="story-of">
-            <ol className="news">
-              {[...news]
-                .reverse()
-                .slice(0, 5)
-                .map((e) => (
-                  <li key={e.at + e.text} className={e.kind}>
-                    <time>{clock(e.at)}</time>
-                    <span>{e.text}</span>
+          </ul>
+          <p role="alert" className="problem">
+            {problem}
+          </p>
+        </section>
+      </div>
+      {children}
+      <div className="content">
+        {/* The result, as soon as something was started. */}
+        {before && (
+          <section className="result" aria-live="polite">
+            <h2>{done ? (lost ? "The books do not match" : "The bank survived") : "Watch the planes"}</h2>
+            <dl>
+              <div className={lost ? "lost bad" : "lost"}>
+                <dt>Money lost</dt>
+                <dd>{rupees(Math.abs(lost))}</dd>
+              </div>
+              {(
+                [
+                  ["Arrived", since("POSTED")],
+                  ["Holding now", count("PENDING")],
+                  ["Returned", since("REVERSED")],
+                  ["Stopped", since("FAILED")],
+                ] as const
+              ).map(([label, v]) => (
+                <div key={label}>
+                  <dt>{label}</dt>
+                  <dd>
+                    <Rolling value={v} show={(x) => Math.round(x)} />
+                  </dd>
+                </div>
+              ))}
+            </dl>
+            {/* On the left what happened, on the right what it means. */}
+            <div className="story-of">
+              <ol className="news">
+                {[...news]
+                  .reverse()
+                  .slice(0, 5)
+                  .map((e) => (
+                    <li key={e.at + e.text} className={e.kind}>
+                      <time>{clock(e.at)}</time>
+                      <span>{e.text}</span>
+                    </li>
+                  ))}
+              </ol>
+              {/* While it runs: what to look for. Afterwards: what the bank did, and the idea behind it. */}
+              <div className="lesson">
+                {done
+                  ? before.kinds.map((k) => (
+                      <p key={k}>
+                        <b>{TROUBLES.find((t) => t.kind === k)!.title}</b>
+                        {LESSON[k][0]} <em>{LESSON[k][1]}</em>
+                      </p>
+                    ))
+                  : before.kinds.map((k) => (
+                      <p key={k}>
+                        <b>Look for</b>
+                        {TROUBLES.find((t) => t.kind === k)!.watch}
+                      </p>
+                    ))}
+              </div>
+            </div>
+            {/* What to do next. */}
+            {done && (
+              <p className="buttons">
+                <a className="run" href="#prove">
+                  <Icon name="scale" />
+                  Count every rupee
+                </a>
+                <a className="plain" href="#follow">
+                  Follow one payment
+                  <Icon name="next" />
+                </a>
+                {/* The buttons are above the airfield, so offer a way back up. */}
+                <button className="plain" onClick={() => glide("#missions")}>
+                  Try another disaster
+                </button>
+              </p>
+            )}
+          </section>
+        )}
+        {/* For people who want to choose everything themselves. Closed at first, so the page stays simple. */}
+        <details className="own">
+          <summary>
+            <span>Build your own disaster</span>
+            <small>Choose from seven kinds of trouble and set how bad each one is</small>
+          </summary>
+          <div className="builder">
+            <section className="troubles">
+              <ul>
+                {TROUBLES.map((t) => (
+                  <li key={t.kind} className={on.has(t.kind) ? "on" : ""}>
+                    <label className="pick">
+                      <input type="checkbox" checked={on.has(t.kind)} onChange={() => flip(t.kind)} />
+                      <Icon name={t.icon} size={30} />
+                      <span>
+                        <b>{t.title}</b>
+                        {t.what}
+                      </span>
+                      <i className="tick">
+                        <Icon name="check" size={20} />
+                      </i>
+                    </label>
+                    {/* inert: the settings of a switched-off trouble cannot be clicked or reached with Tab. */}
+                    <div className="settings" inert={!on.has(t.kind)}>
+                      <div>
+                        <div className="fields">
+                          <Settings step={steps[t.kind]} set={(x) => setSteps((all) => ({ ...all, [t.kind]: x }))} />
+                        </div>
+                        <p className="watch">
+                          <b>Watch for:</b> {t.watch}
+                        </p>
+                      </div>
+                    </div>
                   </li>
                 ))}
-            </ol>
-            {/* While it runs: what to look for. Afterwards: what the bank did, and the idea behind it. */}
-            <div className="lesson">
-              {done
-                ? before.kinds.map((k) => (
-                    <p key={k}>
-                      <b>{TROUBLES.find((t) => t.kind === k)!.title}</b>
-                      {LESSON[k][0]} <em>{LESSON[k][1]}</em>
-                    </p>
-                  ))
-                : before.kinds.map((k) => (
-                    <p key={k}>
-                      <b>Look for</b>
-                      {TROUBLES.find((t) => t.kind === k)!.watch}
-                    </p>
-                  ))}
-            </div>
-          </div>
-          {/* What to do next. */}
-          {done && (
-            <p className="buttons">
-              <a className="run" href="#prove">
-                <Icon name="scale" />
-                Count every rupee
-              </a>
-              <a className="plain" href="#follow">
-                Follow one payment
-                <Icon name="next" />
-              </a>
-            </p>
-          )}
-        </section>
-      )}
-      {/* The five big buttons: one click, one disaster. */}
-      <section className="missions">
-        <h2>{before ? "Try another one" : "Pick a disaster"}</h2>
-        {readOnly && (
-          <p className="problem">This is a recording. Switch to the browser model at the top to break something.</p>
-        )}
-        <ul>
-          {MISSIONS.map((m) => (
-            <li key={m.name}>
-              <button disabled={busy} onClick={() => launch(m.kinds, m.rate)}>
-                <Icon name={m.icon} size={34} />
-                <b>{m.name}</b>
-                <span>{m.ask}</span>
-                <i>
-                  {frame.running ? "Wait" : "Start"}
-                  <Icon name="next" />
-                </i>
+              </ul>
+            </section>
+            {/* What will happen when you press Run. */}
+            <section className="plan">
+              <h2>Your flight plan</h2>
+              <ol>
+                {chosen.map((t) => (
+                  <li key={t.kind}>
+                    <Icon name={t.icon} />
+                    {t.title}
+                  </li>
+                ))}
+                {!chosen.length && <li className="nothing">Only normal traffic</li>}
+              </ol>
+              <Slider
+                label="How busy is the bank?"
+                min={0.5}
+                max={8}
+                step={0.5}
+                value={rate}
+                unit={(v) => `${v} a second`}
+                onChange={setRate}
+              />
+              <button
+                className="run"
+                onClick={() =>
+                  launch(
+                    chosen.map((t) => t.kind),
+                    rate,
+                    steps,
+                  )
+                }
+                disabled={busy || limit}
+              >
+                <Icon name="play" />
+                {frame.running ? "Running" : "Run it"}
               </button>
-            </li>
-          ))}
-        </ul>
-        <p role="alert" className="problem">
-          {problem}
-        </p>
-      </section>
-      {/* For people who want to choose everything themselves. Closed at first, so the page stays simple. */}
-      <details className="own">
-        <summary>
-          <span>Build your own disaster</span>
-          <small>Choose from seven kinds of trouble and set how bad each one is</small>
-        </summary>
-        <div className="builder">
-          <section className="troubles">
-            <ul>
-              {TROUBLES.map((t) => (
-                <li key={t.kind} className={on.has(t.kind) ? "on" : ""}>
-                  <label className="pick">
-                    <input type="checkbox" checked={on.has(t.kind)} onChange={() => flip(t.kind)} />
-                    <Icon name={t.icon} size={30} />
-                    <span>
-                      <b>{t.title}</b>
-                      {t.what}
-                    </span>
-                    <i className="tick">
-                      <Icon name="check" size={20} />
-                    </i>
-                  </label>
-                  {/* inert: the settings of a switched-off trouble cannot be clicked or reached with Tab. */}
-                  <div className="settings" inert={!on.has(t.kind)}>
-                    <div>
-                      <div className="fields">
-                        <Settings step={steps[t.kind]} set={(x) => setSteps((all) => ({ ...all, [t.kind]: x }))} />
-                      </div>
-                      <p className="watch">
-                        <b>Watch for:</b> {t.watch}
-                      </p>
-                    </div>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </section>
-          {/* What will happen when you press Run. */}
-          <section className="plan">
-            <h2>Your flight plan</h2>
-            <ol>
-              {chosen.map((t) => (
-                <li key={t.kind}>
-                  <Icon name={t.icon} />
-                  {t.title}
-                </li>
-              ))}
-              {!chosen.length && <li className="nothing">Only normal traffic</li>}
-            </ol>
-            <Slider
-              label="How busy is the bank?"
-              min={0.5}
-              max={8}
-              step={0.5}
-              value={rate}
-              unit={(v) => `${v} a second`}
-              onChange={setRate}
-            />
-            <button
-              className="run"
-              onClick={() =>
-                launch(
-                  chosen.map((t) => t.kind),
-                  rate,
-                  steps,
-                )
-              }
-              disabled={busy || limit}
-            >
-              <Icon name="play" />
-              {frame.running ? "Running" : "Run it"}
-            </button>
-            {limit && <p className="problem">The real bank takes 6 at a time. Remove one.</p>}
-            <p className="how">
-              {real
-                ? "This acts on the real bank on this laptop. It does the steps one after another."
-                : "This runs in your browser. Crashes start first, so the rest happens while things are broken."}
-            </p>
-            <h3>Or start from one of these</h3>
-            <ul className="presets">
-              {PRESETS.map((p) => (
-                <li key={p.name}>
-                  <button
-                    className="plain"
-                    onClick={() => {
-                      setOn(new Set(p.kinds));
-                      setRate(p.rate);
-                    }}
-                  >
-                    {p.name}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </section>
-        </div>
-      </details>
+              {limit && <p className="problem">The real bank takes 6 at a time. Remove one.</p>}
+              <p className="how">
+                {real
+                  ? "This acts on the real bank on this laptop. It does the steps one after another."
+                  : "This runs in your browser. Crashes start first, so the rest happens while things are broken."}
+              </p>
+              <h3>Or start from one of these</h3>
+              <ul className="presets">
+                {PRESETS.map((p) => (
+                  <li key={p.name}>
+                    <button
+                      className="plain"
+                      onClick={() => {
+                        setOn(new Set(p.kinds));
+                        setRate(p.rate);
+                      }}
+                    >
+                      {p.name}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          </div>
+        </details>
+      </div>
     </div>
   );
 }

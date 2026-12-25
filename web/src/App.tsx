@@ -8,7 +8,7 @@ import { Follow } from "./Follow";
 import { Home, Passport, STAMPS } from "./Home";
 import { Prove } from "./Prove";
 import { Security } from "./Security";
-import { Icon, clock } from "./ui";
+import { Icon, clock, glide } from "./ui";
 import { Board, Gauges, Pass } from "./Watch";
 
 // The six stops along the runway. `ask` is the question the place answers, for people who have never seen a bank from inside.
@@ -52,38 +52,85 @@ const here = () =>
     PLACES.findIndex((p) => p.id === location.hash.slice(1)),
   );
 
-/** The page number, from the address bar. Going right slides left, going back slides right. */
+// What the browser tells us before it moves in its history. "traverse" = the visitor pressed back or forward.
+type Travel = EventTarget & {
+  addEventListener(type: "navigate", f: (e: Event & { navigationType: string }) => void): void;
+};
+
+/**
+ * Where we are, from the address bar. Two answers on purpose:
+ *   sign  = the place that was chosen. The runway uses it at once, so the plane leaves immediately.
+ *   place = the page that is drawn. It follows two pictures later.
+ * CAREFUL: building a page can keep a slow laptop busy for half a second. A plane that is already moving is
+ * moved by the graphics chip and stays smooth meanwhile. Started together, the plane would freeze and then jump.
+ */
 function usePlace() {
-  // now = the place we are at, readable inside the listener below.
-  const [place, setPlace] = useState(here),
-    now = useRef(place);
+  const [sign, setSign] = useState(here),
+    [place, setPlace] = useState(sign);
+  // now = the place we are at, readable inside the listeners below.
+  const now = useRef(sign);
   useEffect(() => {
+    // wait = the ticket for the next picture. spots = how far down each place was when we left it.
+    let wait = 0,
+      back = false;
+    const spots = new Map<number, number>();
+    // Older browsers do not have `navigation`. Then the back button simply shows the top of the page.
+    const nav = (window as { navigation?: Travel }).navigation;
+    const travel = (e: Event & { navigationType: string }) => {
+      spots.set(now.current, scrollY);
+      back = e.navigationType === "traverse";
+    };
     // Runs when the address changes: a click on a sign, or the browser's back button.
     const move = () => {
       const next = here(),
-        root = document.documentElement;
+        on = next > now.current;
       // Same place: nothing to do.
       if (next === now.current) return;
-      // The CSS reads this and slides the page left or right.
-      root.dataset.way = next > now.current ? "on" : "back";
       now.current = next;
-      // flushSync: React must draw the new page right now, because the browser is about to take its "after" picture.
-      const go = () => {
-        flushSync(() => setPlace(next));
-        scrollTo(0, 0);
-      };
-      // A view transition = the browser takes a picture before and after, and blends them. Older browsers just switch.
-      if (document.startViewTransition && !matchMedia("(prefers-reduced-motion: reduce)").matches)
-        document.startViewTransition(go).ready.catch(() => {});
-      else go(); // A hidden tab skips the slide: that is fine.
+      setSign(next); // First the sign and the plane...
+      cancelAnimationFrame(wait); // (A faster second click replaces the first one.)
+      // ...then, when the browser has shown the plane moving, the page.
+      wait = requestAnimationFrame(() => {
+        wait = requestAnimationFrame(() => {
+          // flushSync: draw the new page right now, because the next line needs its real height.
+          flushSync(() => setPlace(next));
+          // A click starts at the top. Back and forward return to the spot where the visitor was.
+          scrollTo(0, back ? (spots.get(next) ?? 0) : 0);
+          // The new page slides in from the side you are going to.
+          if (!matchMedia("(prefers-reduced-motion: reduce)").matches)
+            document.getElementById("main")!.animate(
+              [
+                { opacity: 0, transform: `translateX(${on ? 48 : -48}px)` },
+                { opacity: 1, transform: "none" },
+              ],
+              { duration: 420, easing: "cubic-bezier(0.16, 1, 0.3, 1)" },
+            );
+        });
+      });
     };
+    nav?.addEventListener("navigate", travel);
     addEventListener("hashchange", move);
     // Stop listening when the page is taken away.
-    return () => removeEventListener("hashchange", move);
+    return () => {
+      cancelAnimationFrame(wait);
+      nav?.removeEventListener("navigate", travel as EventListener);
+      removeEventListener("hashchange", move);
+    };
   }, []);
+  // The name in the browser tab and in the history list.
+  useEffect(() => {
+    document.title = sign ? `${PLACES[sign]!.label} · Hawk X3` : "Hawk X3: break a bank, count every rupee";
+  }, [sign]);
   // The ! says: this index always exists.
-  return PLACES[place]!.id;
+  return { sign: PLACES[sign]!.id, place: PLACES[place]!.id };
 }
+
+// A click on the name or on the sign of the page you are already on: the address does not change, so the
+// browser does nothing by itself. People expect to go back to the top.
+const toTop = (id: string) => {
+  if (PLACES[here()]!.id === id)
+    scrollTo({ top: 0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+};
 
 /** The runway along the top. Each place is a taxiway sign; the plane taxis to the one you choose. Black with yellow letters means "you are here", as on real airports. */
 function Runway({ place, paused, setPaused }: { place: string; paused: boolean; setPaused: (p: boolean) => void }) {
@@ -111,7 +158,7 @@ function Runway({ place, paused, setPaused }: { place: string; paused: boolean; 
   // The bar at the top: name, six signs, plane, pause button.
   return (
     <header className="runway">
-      <a className="logo" href="#home" aria-label="Hawk X3, start page">
+      <a className="logo" href="#home" aria-label="Hawk X3, start page" onClick={() => toTop("home")}>
         HAWK<b>X3</b>
       </a>
       <nav ref={bar} aria-label="Places">
@@ -120,6 +167,7 @@ function Runway({ place, paused, setPaused }: { place: string; paused: boolean; 
             key={p.id}
             // A plain link with #. That is why back, forward and bookmarks work.
             href={`#${p.id}`}
+            onClick={() => toTop(p.id)}
             aria-current={p.id === place ? "page" : undefined}
             style={{ animationDelay: `${150 + i * 90}ms` }}
           >
@@ -146,7 +194,7 @@ function Runway({ place, paused, setPaused }: { place: string; paused: boolean; 
 export function App() {
   // Where the data comes from, the newest frame, and what the buttons do.
   const { source, setSource, frame, online, player, act } = useFeed();
-  const place = usePlace();
+  const { sign, place } = usePlace();
   // The payment the visitor clicked on.
   const [selected, setSelected] = useState<string | null>(null);
   // The pause button at the top.
@@ -193,13 +241,9 @@ export function App() {
   // useCallback keeps the same function between redraws.
   const select = useCallback((id: string) => {
     setSelected(id);
-    // The pass must be on the screen after a click on a plane or a row. "nearest" does nothing when it already is.
-    document
-      .getElementById("pass")
-      ?.scrollIntoView({
-        behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-        block: "nearest",
-      });
+    // Show what the click changed: the journey on Follow, the pass on Watch.
+    if (here() === PLACES.findIndex((p) => p.id === "follow")) glide(".journey");
+    else glide("#pass", "nearest");
   }, []);
 
   // Stamps: each is given once and remembered in this browser only.
@@ -250,6 +294,46 @@ export function App() {
   };
   const stamp = STAMPS.find((s) => s.id === fresh);
 
+  // The moving airfield and the news line under it, for Watch and Break.
+  const field = frame && (
+    <>
+      <Airfield
+        key={source}
+        frame={frame}
+        selected={payment?.id ?? null}
+        onSelect={(id) => {
+          select(id);
+          // On Break the pass is not on the page, so go to Follow.
+          if (place === "break") location.hash = "follow";
+        }}
+        paused={paused}
+      />
+      {/* The newest news line. A new key makes React build it again, so it slides in. */}
+      <div className="announce">
+        <p key={news ? news.at + news.text : ""} className={news?.kind}>
+          {news && (
+            <>
+              <time>{clock(news.at)}</time>
+              <span>{news.text}</span>
+            </>
+          )}
+        </p>
+        {place === "watch" && (
+          <a className="go" href="#break">
+            <Icon name="bolt" />
+            Break something
+          </a>
+        )}
+        {/* On Break the result is below the airfield, often outside the screen. This button shows the way. */}
+        {place === "break" && over && (
+          <button className="go" onClick={() => glide(".result")}>
+            See what happened
+          </button>
+        )}
+      </div>
+    </>
+  );
+
   // From here on: what is on the page.
   return (
     <div className={paused ? "app paused" : "app"}>
@@ -265,12 +349,12 @@ export function App() {
         Skip to the content
       </a>
       {/* The runway with the signs. */}
-      <Runway place={place} paused={paused} setPaused={setPaused} />
+      <Runway place={sign} paused={paused} setPaused={setPaused} />
       <main id="main" tabIndex={-1} className={place === "home" ? "home" : ""}>
         {place === "home" ? (
           <Home frame={frame} got={got} />
-        // Every place except the start page has a title, a question and the source at the top.
         ) : (
+          // Every place except the start page has a title, a question and the source at the top.
           <>
             <div className="intro">
               <div>
@@ -342,38 +426,12 @@ export function App() {
               </div>
             ) : (
               <>
-                {/* The moving airfield, on Watch and Break. */}
-                {(place === "watch" || place === "break") && (
-                  <>
-                    <Airfield
-                      key={source}
-                      frame={frame}
-                      selected={payment?.id ?? null}
-                      onSelect={(id) => {
-                        select(id);
-                        // On Break the pass is not on the page, so go to Follow.
-                        if (place === "break") location.hash = "follow";
-                      }}
-                      paused={paused}
-                    />
-                    {/* The newest news line. A new key makes React build it again, so it slides in. */}
-                    <div className="announce">
-                      <p key={news ? news.at + news.text : ""} className={news?.kind}>
-                        {news && (
-                          <>
-                            <time>{clock(news.at)}</time>
-                            <span>{news.text}</span>
-                          </>
-                        )}
-                      </p>
-                      {place === "watch" && (
-                        <a className="go" href="#break">
-                          <Icon name="bolt" />
-                          Break something
-                        </a>
-                      )}
-                    </div>
-                  </>
+                {place === "watch" && field}
+                {place === "break" && (
+                  // Break: choose a disaster, watch it on the airfield, read the result. The stamps are at the end.
+                  <Break frame={frame} act={act} real={real} readOnly={readOnly} run={run} setRun={setRun}>
+                    {field}
+                  </Break>
                 )}
                 {/* The content of each place. */}
                 <div className="content">
@@ -399,16 +457,19 @@ export function App() {
                       <Gauges frame={frame} act={act} readOnly={readOnly} />
                     </>
                   )}
-                  {/* Break: choose a disaster, and the stamps under it. */}
-                  {place === "break" && (
-                    <>
-                      <Break frame={frame} act={act} real={real} readOnly={readOnly} run={run} setRun={setRun} />
-                      <Passport got={got} />
-                    </>
-                  )}
+                  {/* Break: the stamps you can earn here. */}
+                  {place === "break" && <Passport got={got} />}
                   {/* Follow: one payment, step by step. */}
                   {place === "follow" && (
-                    <Follow frame={frame} payment={payment} history={history} act={act} onSelect={select} earn={earn} />
+                    <Follow
+                      frame={frame}
+                      payment={payment}
+                      history={history}
+                      act={act}
+                      onSelect={select}
+                      earn={earn}
+                      moving={!paused}
+                    />
                   )}
                   {/* Security: who was stopped. */}
                   {place === "security" && (
